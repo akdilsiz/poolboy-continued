@@ -1,4 +1,4 @@
-%% Poolboy - A hunky Erlang worker pool factory
+%% Poolboy Continued - Worker checkout, waiting callers and lease tracking.
 
 -module(poolboy).
 -behaviour(gen_server).

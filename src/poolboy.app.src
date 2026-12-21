@@ -1,10 +1,12 @@
 {application, poolboy, [
-    {description, "A hunky Erlang worker pool factory"},
-    {vsn, "1.5.2"},
+    {description, "Poolboy Continued: a worker pool for Erlang/OTP"},
+    {vsn, "1.6.0"},
+    {pkg_name, "poolboy_continued"},
     {applications, [kernel, stdlib]},
     {registered, [poolboy]},
 
-    {maintainers, ["Devin Torres", "Andrew Thompson", "Kurt Williams"]},
-    {licenses, ["Unlicense", "Apache 2.0"]},
-    {links, [{"GitHub", "https://github.com/devinus/poolboy"}]}
+    {maintainers, ["akdilsiz"]},
+    {licenses, ["Unlicense"]},
+    {include_paths, ["UNLICENSE"]},
+    {links, [{"GitHub", "https://github.com/akdilsiz/poolboy-continued"}]}
 ]}.

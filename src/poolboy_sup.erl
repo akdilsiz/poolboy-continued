@@ -1,4 +1,4 @@
-%% Poolboy - A hunky Erlang worker pool factory
+%% Poolboy Continued - Supervisor for individual pool workers.
 
 -module(poolboy_sup).
 -behaviour(supervisor).

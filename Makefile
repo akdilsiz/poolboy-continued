@@ -11,7 +11,7 @@ test:
 	@$(REBAR) eunit
 
 qc: compile
-	@$(REBAR) eqc
+	@$(REBAR) as qc eqc
 
 clean:
 	@$(REBAR) clean

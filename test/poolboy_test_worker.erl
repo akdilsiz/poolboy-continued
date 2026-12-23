@@ -8,7 +8,10 @@
 
 %% The probe reports each outcome and can gate selected starts before returning.
 %% A gate lets the test queue pool requests before any repair timer is scheduled.
--spec start_link(list()) -> {ok, pid()} | {error, term()} | ignore.
+%% In RejectStarts a bare attempt number is a rejection; {Attempt, ignore} and
+%% {Attempt, info} choose the other results a start function may return.
+-spec start_link(list()) ->
+    {ok, pid()} | {ok, pid(), info} | {error, term()} | ignore.
 start_link([{start_probe, {Observer, Counter, RejectStarts, GateStarts}}]) ->
     Attempt = atomics:add_get(Counter, 1, 1),
     case lists:member(Attempt, GateStarts) of
@@ -20,15 +23,26 @@ start_link([{start_probe, {Observer, Counter, RejectStarts, GateStarts}}]) ->
             end;
         false -> ok
     end,
-    Result = case lists:member(Attempt, RejectStarts) of
-        true -> {error, test_start_rejected};
-        false -> start_link([])
-    end,
+    Result = start_result(Attempt, RejectStarts),
     Time = erlang:monotonic_time(millisecond),
     Observer ! {Counter, Attempt, self(), Result, Time},
     Result;
 start_link(_Args) ->
     gen_server:start_link(?MODULE, [], []).
+
+%% Only an accepted result starts a process, so a refusal leaves no child.
+start_result(Attempt, RejectStarts) ->
+    case lists:member(Attempt, RejectStarts) of
+        true -> {error, test_start_rejected};
+        false ->
+            case proplists:get_value(Attempt, RejectStarts) of
+                undefined -> start_link([]);
+                ignore -> ignore;
+                info ->
+                    {ok, Pid} = start_link([]),
+                    {ok, Pid, info}
+            end
+    end.
 
 init([]) ->
     {ok, undefined}.

@@ -6,7 +6,7 @@
 -export([checkout/1, checkout/2, checkout/3, checkout_lease/3, checkin/2,
          checkin/3, transaction/2, transaction/3,
          child_spec/2, child_spec/3, child_spec/4, start/1,
-         start/2, start_link/1, start_link/2, stop/1, status/1]).
+         start/2, start_link/1, start_link/2, stop/1, status/1, health/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 -export_type([pool/0]).
@@ -61,8 +61,8 @@ checkout(Pool, Block) ->
     checkout(Pool, Block, ?TIMEOUT).
 
 %% @doc Borrow a worker or return full when waiting is disabled and capacity
-%% is exhausted. A rejected overflow start or a blocking request to a fixed
-%% pool with no workers and no retries left exits with worker_start_failed.
+%% is exhausted. A rejected overflow start or a blocking request to a pool
+%% with no worker left and no retries left exits with worker_start_failed.
 -spec checkout(Pool :: pool(), Block :: boolean(), Timeout :: timeout())
     -> pid() | full.
 checkout(Pool, Block, Timeout) ->
@@ -177,6 +177,14 @@ stop(Pool) ->
 status(Pool) ->
     gen_server:call(Pool, status).
 
+%% @doc Report whether the pool is repairing lost workers and how many claimed
+%% slots have no worker; in the state ok that count is 0. Start reasons, PIDs
+%% and worker arguments are never part of the reply.
+-spec health(Pool :: pool()) ->
+    #{state := ok | repairing | paused, missing := non_neg_integer()}.
+health(Pool) ->
+    gen_server:call(Pool, health).
+
 init({PoolArgs, WorkerArgs}) ->
     process_flag(trap_exit, true),
     Waiting = queue:new(),
@@ -237,8 +245,11 @@ handle_call({checkout_lease, {lease, Ref} = Key, Block}, From, State)
     handle_call({checkout, Key, Block}, From, State);
 handle_call({checkout, CRef, Block}, {FromPid, _} = From, State0) ->
     %% A probe must serve older waiters before this request can take a PID.
+    %% A waiter that left a paused pool can leave its overflow claim behind.
+    %% Give it back first, so that capacity is judged as it really is.
     State = case State0#state.repair of
-        {paused, Until} -> probe_if_due(Until, State0);
+        {paused, Until} ->
+            probe_if_due(Until, release_unclaimed_overflow(State0, 0));
         _ -> State0
     end,
     #state{supervisor = Sup,
@@ -285,6 +296,14 @@ handle_call(status, _From, State) ->
            overflow = Overflow} = State,
     StateName = state_name(State),
     {reply, {StateName, queue:len(Workers), Overflow, ets:info(Monitors, size)}, State};
+%% Only the repair state and a count leave the manager.
+handle_call(health, _From, State) ->
+    Health = case State#state.repair of
+        none -> ok;
+        {retry, _, _} -> repairing;
+        {paused, _} -> paused
+    end,
+    {reply, #{state => Health, missing => missing_workers(State)}, State};
 %% Undocumented, but 1.5.2 callers got a list with the next worker first, so
 %% the internal queue must not leak into the reply.
 handle_call(get_avail_workers, _From, State) ->
@@ -326,18 +345,13 @@ handle_info({'EXIT', Pid, _Reason}, State) ->
         [{Pid, _, MRef}] ->
             true = erlang:demonitor(MRef),
             true = ets:delete(Monitors, Pid),
-            NewState = handle_worker_exit(Pid, State),
+            NewState = handle_lost_worker(State),
             {noreply, NewState};
         [] ->
             case queue:member(Pid, State#state.workers) of
                 true ->
                     W = filter_worker_by_pid(Pid, State#state.workers),
-                    case State#state.max_overflow of
-                        0 -> {noreply, fixed_worker_exit(State#state{workers = W})};
-                        _ ->
-                            NewWorker = new_worker(State#state.supervisor),
-                            {noreply, State#state{workers = queue:in(NewWorker, W)}}
-                    end;
+                    {noreply, handle_lost_worker(State#state{workers = W})};
                 false ->
                     {noreply, State}
             end
@@ -347,10 +361,7 @@ handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, State) ->
-    case State#state.repair of
-        {retry, Ref, _} -> erlang:cancel_timer(Ref);
-        _ -> ok
-    end,
+    ok = cancel_repair_timer(State),
     Workers = queue:to_list(State#state.workers),
     ok = lists:foreach(fun (W) -> unlink(W) end, Workers),
     true = exit(State#state.supervisor, shutdown),
@@ -367,19 +378,26 @@ start_pool(StartFun, PoolArgs, WorkerArgs) ->
             gen_server:StartFun(Name, ?MODULE, {PoolArgs, WorkerArgs}, [])
     end.
 
-%% Initial population and elastic pool replacement still require success.
+%% Initial population still requires success.
 -spec new_worker(pid()) -> pid().
 new_worker(Sup) ->
     {ok, Pid} = start_worker(Sup),
     Pid.
 
 %% Link only a new child. Let the caller decide whether capacity is optional.
+%% Start information is dropped because the supervisor keeps that child too.
+%% A worker that returns ignore left no child, so it counts as a rejection.
 -spec start_worker(pid()) -> {ok, pid()} | {error, term()}.
 start_worker(Sup) ->
     case supervisor:start_child(Sup, []) of
-        {ok, Pid} = Started ->
+        {ok, Pid} when is_pid(Pid) ->
             true = link(Pid),
-            Started;
+            {ok, Pid};
+        {ok, Pid, _Info} when is_pid(Pid) ->
+            true = link(Pid),
+            {ok, Pid};
+        {ok, undefined} ->
+            {error, worker_start_ignored};
         {error, _} = Error ->
             Error
     end.
@@ -429,6 +447,12 @@ handle_checkin(Pid, State) ->
             true = ets:insert(Monitors, {Pid, CRef, MRef}),
             gen_server:reply(From, Pid),
             State#state{waiting = Left};
+        %% While repairing, the surplus claim may stand for a missing worker.
+        %% Releasing it leaves overflow at 0 or ends the repair, so the second
+        %% decision cannot come back here. The repair path never does: it gives
+        %% slots back before it starts a worker.
+        {empty, _} when Overflow > 0, State#state.repair =/= none ->
+            handle_checkin(Pid, release_unclaimed_overflow(State, 1));
         {empty, Empty} when Overflow > 0 ->
             ok = dismiss_worker(Sup, Pid),
             State#state{waiting = Empty, overflow = Overflow - 1};
@@ -437,48 +461,61 @@ handle_checkin(Pid, State) ->
             State#state{workers = Workers, waiting = Empty, overflow = 0}
     end.
 
-%% Losing another worker must not reset a fixed pool's retry budget.
--spec fixed_worker_exit(#state{}) -> #state{}.
-fixed_worker_exit(State) ->
+%% The one path for a lost worker, already removed from the idle queue or the
+%% lease table. Losing another one must not reset a running retry budget.
+-spec handle_lost_worker(#state{}) -> #state{}.
+handle_lost_worker(State0) ->
+    State = release_unclaimed_overflow(State0, 0),
     case State#state.repair of
         none -> repair_worker(State, ?REPAIR_DELAYS);
         {retry, _, _} -> State;
         {paused, _} -> fail_stranded_waiters(State)
     end.
 
-%% A leased exit has already released its monitor and ETS entry.
-handle_worker_exit(_, #state{max_overflow = 0} = State) ->
-    fixed_worker_exit(State);
-handle_worker_exit(Pid, State) ->
-    #state{supervisor = Sup,
-           monitors = Monitors,
-           overflow = Overflow} = State,
-    case queue:out(State#state.waiting) of
-        {{value, {From, CRef, MRef}}, LeftWaiting} ->
-            NewWorker = new_worker(State#state.supervisor),
-            true = ets:insert(Monitors, {NewWorker, CRef, MRef}),
-            gen_server:reply(From, NewWorker),
-            State#state{waiting = LeftWaiting};
-        {empty, Empty} when Overflow > 0 ->
-            State#state{overflow = Overflow - 1, waiting = Empty};
-        {empty, Empty} ->
-            W = filter_worker_by_pid(Pid, State#state.workers),
-            Workers = queue:in(new_worker(Sup), W),
-            State#state{workers = Workers, waiting = Empty}
+%% Overflow workers are started only on demand, so a claimed overflow slot
+%% that nobody waits for is given back instead of repaired. With a waiting
+%% caller the claim stays. Returning counts a worker on its way back: its
+%% lease row is already deleted and it is not idle yet.
+-spec release_unclaimed_overflow(#state{}, 0 | 1) -> #state{}.
+release_unclaimed_overflow(#state{overflow = 0} = State, _Returning) ->
+    State;
+release_unclaimed_overflow(State, Returning) ->
+    case queue:is_empty(State#state.waiting) of
+        false -> State;
+        true ->
+            Missing = missing_workers(State) - Returning,
+            Released = min(State#state.overflow, max(Missing, 0)),
+            Next = State#state{overflow = State#state.overflow - Released},
+            case Missing =< Released of
+                true ->
+                    ok = cancel_repair_timer(Next),
+                    Next#state{repair = none};
+                false -> Next
+            end
     end.
 
+%% The timer may already have fired. No later state keeps its reference, so
+%% handle_info/2 ignores that message.
+-spec cancel_repair_timer(#state{}) -> ok.
+cancel_repair_timer(#state{repair = {retry, Ref, _}}) ->
+    _ = erlang:cancel_timer(Ref),
+    ok;
+cancel_repair_timer(_State) ->
+    ok.
+
 %% A timer represents a missing slot, never an idle worker or a lease.
--spec repair_worker(#state{}, [pos_integer()] | probe) -> #state{}.
-repair_worker(State, Budget) ->
-    Missing = State#state.size - worker_count(State),
+-spec repair_worker(#state{}, [pos_integer()]) -> #state{}.
+repair_worker(State0, Budget) ->
+    State = release_unclaimed_overflow(State0, 0),
+    Missing = missing_workers(State),
     case Missing > 0 andalso start_worker(State#state.supervisor) of
         false -> State#state{repair = none};
         {ok, Pid} ->
-            %% Fixed pools have no overflow to retire. Reuse FIFO handoff.
+            %% Overflow nobody waits for was given back above, so this is the
+            %% FIFO handoff or an idle worker, never a retirement.
             Next = handle_checkin(Pid, State),
             case Missing of
                 1 -> Next#state{repair = none};
-                _ when Budget =:= probe -> pause_repair(Next);
                 _ -> schedule_repair(Next, ?FIRST_RETRY, Budget)
             end;
         {error, _} ->
@@ -493,6 +530,13 @@ repair_worker(State, Budget) ->
 worker_count(State) ->
     queue:len(State#state.workers) + ets:info(State#state.monitors, size).
 
+%% Claimed slots that have no worker. Repair, release and health must agree.
+%% A negative size claims no slot, as at initial population; counting it would
+%% leave a lost overflow worker's slot claimed for ever.
+-spec missing_workers(#state{}) -> integer().
+missing_workers(State) ->
+    max(State#state.size, 0) + State#state.overflow - worker_count(State).
+
 %% A new reference makes late notifications from previous attempts harmless.
 -spec schedule_repair(#state{}, pos_integer(), [pos_integer()]) -> #state{}.
 schedule_repair(State, Delay, Rest) ->
@@ -503,7 +547,30 @@ schedule_repair(State, Delay, Rest) ->
 -spec pause_repair(#state{}) -> #state{}.
 pause_repair(State) ->
     Until = erlang:monotonic_time(millisecond) + ?PROBE_COOLDOWN,
-    fail_stranded_waiters(State#state{repair = {paused, Until}}).
+    Paused = fail_stranded_waiters(State#state{repair = {paused, Until}}),
+    %% Warn once per ended retry series, the follow-ups of a probe included. A
+    %% refused probe only renews the pause, and releasing unclaimed overflow can
+    %% leave nothing to pause for.
+    case {State#state.repair, Paused#state.repair} of
+        {{retry, _, _}, {paused, _}} -> warn_paused(Paused);
+        _ -> ok
+    end,
+    Paused.
+
+%% A smaller pool leaves no crash report, so say it once. The start reason and
+%% worker arguments may hold secrets and are not logged. error_logger exists on
+%% every supported release, unlike logger.
+-spec warn_paused(#state{}) -> ok.
+warn_paused(State) ->
+    Name = case erlang:process_info(self(), registered_name) of
+        {registered_name, Registered} -> Registered;
+        [] -> undefined
+    end,
+    error_logger:warning_msg(
+        "Poolboy pool ~p (registered name ~p) paused worker repair: "
+        "missing ~p, size ~p, max_overflow ~p~n",
+        [self(), Name, missing_workers(State), State#state.size,
+         State#state.max_overflow]).
 
 %% With no worker left even an infinite checkout must get a terminal reply.
 -spec fail_stranded_waiters(#state{}) -> #state{}.
@@ -514,16 +581,22 @@ fail_stranded_waiters(State) ->
                 demonitor(MRef, [flush]),
                 gen_server:reply(From, worker_start_failed)
             end, queue:to_list(State#state.waiting)),
-            State#state{waiting = queue:new()};
+            %% Nobody waits any more, so the answered callers' slots go back.
+            release_unclaimed_overflow(State#state{waiting = queue:new()}, 0);
         _ -> State
     end.
 
 %% Serialize demand probes and keep idle checkouts independent of backoff.
+%% With a free overflow slot the checkout gets its own start, so a probe would
+%% try two starts for one caller.
+%% A probe has no retry budget: a refusal pauses at once. A success refills the
+%% remaining slots one by one, until the first refusal.
 -spec probe_if_due(integer(), #state{}) -> #state{}.
 probe_if_due(Until, State) ->
     case queue:is_empty(State#state.workers) andalso
+         State#state.overflow >= State#state.max_overflow andalso
          erlang:monotonic_time(millisecond) >= Until of
-        true -> repair_worker(State, probe);
+        true -> repair_worker(State, []);
         false -> State
     end.
 

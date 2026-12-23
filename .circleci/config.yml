@@ -10,6 +10,9 @@ jobs:
       check_package:
         type: boolean
         default: false
+      check_properties:
+        type: boolean
+        default: false
     docker:
       - image: << parameters.image >>
     environment:
@@ -39,6 +42,15 @@ jobs:
             make test 2>&1 | tee _build/eunit.log
             # Rebar3 and the verbose EUnit reporter use different summaries.
             grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/eunit.log
+      - when:
+          condition: << parameters.check_properties >>
+          steps:
+            - run:
+                name: Run the PropEr properties and reject an empty suite
+                command: |
+                  set -euo pipefail
+                  make qc 2>&1 | tee _build/qc.log
+                  grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/qc.log
       - when:
           condition: << parameters.check_package >>
           steps:
@@ -72,7 +84,7 @@ jobs:
                     Get = fun(Key) -> maps:get(atom_to_binary(Key, utf8), Meta) end,
                     true = Get(name) =:= list_to_binary("poolboy_continued"),
                     true = Get(app) =:= list_to_binary("poolboy"),
-                    true = Get(version) =:= list_to_binary("1.6.0"),
+                    true = Get(version) =:= list_to_binary("1.6.1"),
                     true = Get(licenses) =:= [list_to_binary("Unlicense")],
                     halt().'
                   for file in README.md LICENSE UNLICENSE src/*.erl; do
@@ -88,7 +100,39 @@ workflows:
           otp: "22.3.4.26"
           image: erlang@sha256:f5c84265a0bda184dfcc756b27057eadb21d808745222934d13de2418441b4ce
       - verify:
+          name: otp-23
+          otp: "23.3.4.20"
+          image: erlang@sha256:1a3eee92803cab54e8e56337ebde236c08eea91045b13f3d1e525350e57ab1ef
+          requires: [otp-22]
+      - verify:
+          name: otp-24
+          otp: "24.3.4.17"
+          image: erlang@sha256:49e6634c692ca23fb66b4f73592d4b03d1ec506bb9ac342c88da1145b648f9d5
+          requires: [otp-22]
+      - verify:
+          name: otp-25
+          otp: "25.3.2.21"
+          image: erlang@sha256:a7292ee0ddf42c50dc29363433353202a72cd0f8ae44c00b3b6b1a277c69a090
+          requires: [otp-22]
+      - verify:
+          name: otp-26
+          otp: "26.2.5.21"
+          image: erlang@sha256:26fbbe7a3eed809fce152dc8955e7aaad0d764031c60130377dfd53c6f1a3323
+          requires: [otp-22]
+      - verify:
           name: otp-27
           otp: "27.2.2"
           image: erlang@sha256:f305e368dd40b133aee0869bfede81f4b6d0b2cf7f95b412e3425d60d5813382
           check_package: true
+          requires: [otp-22]
+      - verify:
+          name: otp-28
+          otp: "28.5.0.11"
+          image: erlang@sha256:a352701da4ba68f5b29e3794e6cfbaa5ba09946a8a5404c41738a64727f9a7de
+          check_properties: true
+          requires: [otp-22]
+      - verify:
+          name: otp-29
+          otp: "29.2.1"
+          image: erlang@sha256:21ba1edeafb3266afd5e0f95c30bcb41823e9767e8cf78053a7d1efb778baa90
+          requires: [otp-22]

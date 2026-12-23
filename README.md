@@ -20,7 +20,7 @@ With Rebar3, use this entry in the `deps` list of your application's
 `rebar.config`:
 
 ```erlang
-{poolboy, "1.6.0", {pkg, poolboy_continued}}
+{poolboy, "1.6.1", {pkg, poolboy_continued}}
 ```
 
 With Mix, use this entry in `deps` instead:
@@ -138,11 +138,13 @@ A duplicate PID-only return can still release a later PID-only checkout.
 | `size` | `5` | Base number of workers started with the pool. |
 | `max_overflow` | `10` | Extra workers allowed when none are idle. Set to `0` for a fixed-size pool. |
 | `strategy` | `lifo` | Choose the most recently returned idle worker (`lifo`) or the oldest (`fifo`). |
+| `overflow_ttl` | `0` | Milliseconds to keep unused workers above `size`. `0` stops them on return. Since 1.6.1. |
+| `initial_start` | `required` | With `optional`, the pool starts even if initial workers cannot. Since 1.6.1. |
 
 Waiting callers are served in FIFO order regardless of the idle strategy.
 A returned worker goes to the next waiter first. If nobody is waiting and
 the pool is above its base size, the returning worker is retired, even if
-it was one of the original workers.
+it was one of the original workers. `overflow_ttl` changes that.
 
 When upgrading from 1.5.2, the idle order for `lifo` is unchanged. For
 `fifo`, the first round after start hands workers out in start order
@@ -164,6 +166,29 @@ leases. The last field is not the number of waiting callers.
 failed). `missing` is the number of workers the pool still has to replace.
 `paused` lasts until a checkout needs a new worker and gets one. Both calls
 wait while a worker is starting, so a slow start can make them time out.
+
+### Keep extra workers for a while
+
+If the load stays just above `size`, the pool can stop and start a worker on
+nearly every call. When each worker opens a connection, that is one new
+connection per call. With `overflow_ttl` such a worker stays idle and serves the
+next caller:
+
+```erlang
+PoolArgs = [{name, {local, db_pool}},
+            {worker_module, db_worker},
+            {size, 15},
+            {max_overflow, 2},
+            {overflow_ttl, 5000}].
+```
+
+Extra workers that were not needed for a whole period are stopped, longest idle
+first, so an unused one lives for one to two periods. Waiting callers still come
+first, and `size + max_overflow` stays the limit. For a steady load,
+`max_overflow` `0` with a larger `size` is simpler.
+
+A value that is not a non-negative integer, such as `infinity`, leaves the option
+off. So does a version before 1.6.1, which ignores options it does not know.
 
 ## When a worker cannot start
 
@@ -199,8 +224,14 @@ A non-blocking checkout can return `full` even though no worker is alive.
 A worker's `start_link/1` may also return `{ok, Pid, Info}`; the pool ignores
 `Info`. `ignore` counts as a failed start.
 
-A failed start still stops the pool while the initial workers are being
-started. Supervise the pool.
+By default a failed start still stops the pool while the initial workers are
+being started. Supervise the pool.
+
+With `{initial_start, optional}` the pool starts without them, for example while
+a database is down. It stops at the first failed start, keeps the workers it has
+and retries the rest as described above: three times, then on demand. Every
+failed start is treated alike, so a wrong `worker_module` no longer stops the
+pool either. Check `health/1` after the start.
 
 When upgrading from 1.5.2, note that a failed replacement used to stop the
 pool, so its supervisor restarted it. The pool now stays up. If you used that
@@ -273,9 +304,9 @@ measure the effect of the implementation change on existing clients.
 | [src/poolboy_sup.erl](src/poolboy_sup.erl) | Starts and stops individual worker processes under supervision. |
 | [src/poolboy_worker.erl](src/poolboy_worker.erl) | Startup contract for application-provided workers. |
 | [src/poolboy.app.src](src/poolboy.app.src) | OTP application metadata. |
-| [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and conditional EQC properties. |
+| [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and PropEr properties. |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release and notes for upgrading. |
-| [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, EQC and Dialyzer. |
+| [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, PropEr and Dialyzer. |
 
 ## Thanks
 

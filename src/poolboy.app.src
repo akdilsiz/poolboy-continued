@@ -1,6 +1,6 @@
 {application, poolboy, [
     {description, "Poolboy Continued: a worker pool for Erlang/OTP"},
-    {vsn, "1.6.0"},
+    {vsn, "1.6.1"},
     {pkg_name, "poolboy_continued"},
     {applications, [kernel, stdlib]},
     {registered, [poolboy]},

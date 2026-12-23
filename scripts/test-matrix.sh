@@ -7,8 +7,8 @@ mode=${1:-eunit}
 case "$mode" in
     eunit|--queued-failure|--lease-bench) targets=(22.3.4.26 27.2.2 28.5 29.1.3) ;;
     --lease-aa|--transition) targets=(28.5) ;;
-    --lease-aa-docker|--lease-gc|--lease-profile|--version-compare) targets=(28.5.0.11) ;;
-    *) echo 'Expected eunit, --queued-failure, --transition, --lease-bench, --lease-aa, --lease-aa-docker, --lease-gc, --lease-profile or --version-compare' >&2; exit 2 ;;
+    --lease-aa-docker|--lease-gc|--lease-profile|--version-compare|--overflow-bench) targets=(28.5.0.11) ;;
+    *) echo 'Expected eunit, --queued-failure, --transition, --lease-bench, --lease-aa, --lease-aa-docker, --lease-gc, --lease-profile, --version-compare or --overflow-bench' >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then echo 'Expected one mode' >&2; exit 2; fi
 
@@ -26,19 +26,21 @@ mkdir -p -- "$(dirname -- "$LOG")"
 
 # Send only the source inputs. Never reuse a host build or include a crash dump.
 inputs=(Makefile rebar.config rebar.lock src/poolboy{,_sup,_worker}.erl
-        src/poolboy.app.src test/poolboy{_tests,_test_worker,_eqc,_consumer_tests}.erl)
+        src/poolboy.app.src test/poolboy{_tests,_test_worker,_proper,_consumer_tests}.erl)
 if [[ $mode == --transition || $mode == --version-compare ]]; then
     : "${PREVIOUS_POOLBOY:?Set PREVIOUS_POOLBOY to the absolute path of the old dependency}"
     [[ $PREVIOUS_POOLBOY == /* && $PREVIOUS_POOLBOY != *:* ]] || exit 2
     previous_src=$(realpath -e -- "$PREVIOUS_POOLBOY/src")
     [[ $previous_src != "$PWD/src" && $previous_src != *:* ]] || exit 2
-elif [[ $mode != eunit && $mode != --queued-failure ]]; then
+    previous_version=$(sed -nE 's/.*\{vsn, *"([^"]+)"\}.*/\1/p' "$previous_src/poolboy.app.src")
+elif [[ $mode == --lease-* ]]; then
     inputs+=(test/poolboy_lease_bench.erl)
 fi
 case "$mode" in
     --lease-aa-docker) inputs+=(test/poolboy_aa_resources.erl) ;;
     --lease-gc|--lease-profile) inputs+=(test/poolboy_lease_diagnostics.erl) ;;
     --version-compare) inputs+=(test/poolboy_version_bench.erl) ;;
+    --overflow-bench) inputs+=(test/poolboy_overflow_bench.erl) ;;
 esac
 for file in "${inputs[@]}"; do
     [[ -f $file && ! -L $file ]] || { echo "Invalid matrix input: $file" >&2; exit 1; }
@@ -63,8 +65,8 @@ run_suite() {
     cd "$TMPDIR/poolboy-matrix" || exit 1
     tar -xf -
     if [[ $mode == --transition || $mode == --version-compare ]]; then
-        local previous_src=$1
-        shift
+        local previous_src=$1 previous_version=$2 previous_digest
+        shift 2
     fi
     [[ $(sha256sum "$@" | sha256sum) == "$original" ]] || {
         echo 'Source snapshot changed'; exit 1;
@@ -113,8 +115,15 @@ run_suite() {
         local old_digest new_digest
         old_digest=$(cd "$previous" && sha256sum "${sources[@]}" | sha256sum)
         new_digest=$(sha256sum "${sources[@]}" | sha256sum)
-        [[ ${old_digest%% *} == 1d5a3d8f65dfd2d97c5d2d53cb0d17a4c53d6dcd187a7f9888a7962aec9d0d68 &&
-           ${new_digest%% *} == f5038aeb7a82eb18daad13f925f65e5ae6bea51c89607713c675a7b3eabd29d7 ]] || {
+        case "$mode $previous_version" in
+            '--transition 1.5.2'|'--version-compare 1.5.2')
+                previous_digest=1d5a3d8f65dfd2d97c5d2d53cb0d17a4c53d6dcd187a7f9888a7962aec9d0d68 ;;
+            '--version-compare 1.6.0')
+                previous_digest=f5038aeb7a82eb18daad13f925f65e5ae6bea51c89607713c675a7b3eabd29d7 ;;
+            *) echo "Unsupported previous version: $previous_version"; exit 1 ;;
+        esac
+        [[ ${old_digest%% *} == "$previous_digest" &&
+           ${new_digest%% *} == aec8ada26645d6517e6f5b933e4d1cc324489db68c99837e4dd194f16476af94 ]] || {
             echo 'TRANSITION SOURCE MISMATCH'; exit 1;
         }
         echo "TRANSITION_SOURCE old=${old_digest%% *} candidate=${new_digest%% *}"
@@ -136,7 +145,9 @@ run_suite() {
     # Use the compiled library, not an ambient provider or a previous test build.
     if [[ $mode == --version-compare ]]; then
         sha256sum test/poolboy_version_bench.erl
-    elif [[ $mode != --transition && $mode != --queued-failure ]]; then
+    elif [[ $mode == --overflow-bench ]]; then
+        sha256sum test/poolboy_overflow_bench.erl
+    elif [[ $mode == --lease-* ]]; then
         sha256sum test/poolboy_lease_bench.erl
     fi
     local ebin="$PWD/_build/default/lib/poolboy/ebin"
@@ -154,6 +165,7 @@ run_suite() {
             ["transition", _, _] -> [poolboy_tests];
             ["queued-failure"] -> [poolboy_tests];
             ["version", _, _, _] -> [poolboy_version_bench];
+            ["overflow", _, _, _] -> [poolboy_overflow_bench];
             ["gc", _, _] -> [poolboy_lease_bench,poolboy_lease_diagnostics];
             ["profile", _, _] -> [poolboy_lease_bench,poolboy_lease_diagnostics];
             [_, _, _] -> [poolboy_lease_bench,poolboy_aa_resources];
@@ -174,6 +186,8 @@ run_suite() {
                 io:format("TRANSITION_OK phase=~s version=~s~n", [Phase, Vsn]);
             ["version", Build, Round, Index] -> poolboy_version_bench:run(
                 Build, list_to_integer(Round), list_to_integer(Index));
+            ["overflow", Round, Delay, Arm] -> poolboy_overflow_bench:run(
+                list_to_integer(Round), list_to_integer(Delay), Arm);
             [] -> poolboy_lease_bench:run();
             ["gc", Round, Index] -> poolboy_lease_bench:diagnose(
                 gc, list_to_integer(Round), list_to_integer(Index));
@@ -193,7 +207,7 @@ run_suite() {
         local phase dir vsn
         for phase in initial upgrade rollback; do
             if [[ $phase == upgrade ]]; then
-                dir=$ebin; vsn=1.6.0
+                dir=$ebin; vsn=1.6.1
             else
                 dir="$previous/ebin"; vsn=1.5.2
             fi
@@ -215,10 +229,10 @@ run_suite() {
         for ((round=1; round<=12; round++)); do
             for ((offset=0; offset<10; offset++)); do
                 index=$(( (offset + round - 1) % 10 + 1 ))
-                if (( (round + index) % 2 )); then builds=(1.5.2 1.6.0); else builds=(1.6.0 1.5.2); fi
+                if (( (round + index) % 2 )); then builds=("$previous_version" 1.6.1); else builds=(1.6.1 "$previous_version"); fi
                 for build in "${builds[@]}"; do
                     dir=$ebin
-                    if [[ $build == 1.5.2 ]]; then dir="$previous/ebin"; fi
+                    if [[ $build == "$previous_version" ]]; then dir="$previous/ebin"; fi
                     echo "VERSION_START build=$build round=$round case=$index"
                     "$erl" -noshell -pa "$dir" -eval "$program" -extra \
                         "$dir" "$expected" version "$build" "$round" "$index"
@@ -226,6 +240,22 @@ run_suite() {
             done
         done
         echo 'VERSION COMPARISON COMPLETED'
+        return
+    fi
+    if [[ $mode == --overflow-bench ]]; then
+        # One fresh VM per window. The arms rotate so that each one runs first,
+        # second and third equally often.
+        local round delay offset
+        local -a arms=(immediate kept fixed)
+        for ((round=1; round<=9; round++)); do
+            for delay in 0 1; do
+                for ((offset=0; offset<3; offset++)); do
+                    "$erl" -noshell -pa "$ebin" -eval "$program" -extra "$ebin" "$expected" \
+                        overflow "$round" "$delay" "${arms[(round + offset) % 3]}"
+                done
+            done
+        done
+        echo 'OVERFLOW BENCH COMPLETED'
         return
     fi
     if [[ $mode == --lease-gc || $mode == --lease-profile ]]; then
@@ -298,7 +328,7 @@ run_target() {
         if [[ $mode == --version-compare ]]; then
             # Stream the old sources under their own prefix; the guest sees no mount.
             readonly_paths+=":$previous_src"
-            extra=(previous)
+            extra=(previous "$previous_version")
             previous_inputs=(--transform 's,^\./,previous/,' -C "$previous_src"
                              ./poolboy{.app.src,.erl,_sup.erl,_worker.erl})
         fi
@@ -326,7 +356,7 @@ run_target() {
         local readonly_paths="$PWD:$otp:$lib"
         if [[ $mode == --transition ]]; then
             readonly_paths+=":$previous_src"
-            extra+=("$previous_src")
+            extra+=("$previous_src" "$previous_version")
         fi
         tar -cf - "${inputs[@]}" | TMPDIR= SECRET_SAFE_HOME= SECRET_SAFE_UNSHARE_NET=1 \
             SECRET_SAFE_RO_PATHS="$readonly_paths" "$SAFE_RUN" -- \
@@ -342,7 +372,7 @@ mask() {
 # A summary from an older test build must not satisfy the current gate.
 complete_eunit() {
     local file=$1 count=$2 name
-    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 114 )) || return 1
+    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 149 )) || return 1
     grep -qx 'COMPILE PASSED' "$file" || return 1
     grep -qx 'EUNIT COMPLETED' "$file" || return 1
     for name in fifo_replacement_order lifo_replacement_order \
@@ -395,7 +425,7 @@ complete_docker_aa() {
 # Reject missing, mislabelled or out-of-order windows even on exit zero. Both
 # builds of a case must be adjacent and swap places in every round.
 complete_versions() {
-    awk '
+    awk -v previous="$previous_version" '
         BEGIN {
             split("idle lifo 8 0 1,idle fifo 8 0 1,idle lifo 256 0 1,idle fifo 256 0 1," \
                   "fixed lifo 8 0 64,elastic lifo 4 4 64,handoff lifo 1 0 8," \
@@ -405,7 +435,7 @@ complete_versions() {
             if (active || done) bad=1
             active=1; round=int(n/20)+1
             idx=(int((n%20)/2)+round-1)%10+1
-            build=((round+idx+n)%2 ? "1.5.2" : "1.6.0")
+            build=((round+idx+n)%2 ? previous : "1.6.1")
             key="build=" build " round=" round " case=" idx
             if ($0 != "VERSION_START " key) bad=1
         }
@@ -423,6 +453,19 @@ complete_versions() {
         }
         /^VERSION COMPARISON COMPLETED$/ {done++}
         END {exit (bad || active || n!=240 || done!=1)}
+    ' "$1"
+}
+
+# Require every round, delay and arm exactly once, even on exit zero.
+complete_overflow() {
+    awk '
+        /^OVERFLOW_RESULT / {
+            if (NF != 15 || $2 !~ /^round=[1-9]$/ || $3 !~ /^delay_ms=[01]$/ ||
+                $4 !~ /^arm=(immediate|kept|fixed)$/ || seen[$2,$3,$4]++) bad=1
+            n++
+        }
+        /^OVERFLOW BENCH COMPLETED$/ {done++}
+        END {exit (bad || n!=54 || done!=1)}
     ' "$1"
 }
 
@@ -491,16 +534,23 @@ for v in "${targets[@]}"; do
         fi
     elif [[ $mode == --transition ]]; then
         if grep -qx 'TRANSITION COMPLETED' "$out" && [[ $(grep -c '^TRANSITION_OK ' "$out") == 3 ]]; then
-            result='TRANSITION PASS (1.5.2 -> 1.6.0 -> 1.5.2)'
+            result='TRANSITION PASS (1.5.2 -> 1.6.1 -> 1.5.2)'
         else
             result='FAILED (incomplete transition)'
             failed=1
         fi
     elif [[ $mode == --version-compare ]]; then
         if complete_versions "$out"; then
-            result='VERSION COMPARISON COMPLETE (10 cases, 12 pairs each; 1.5.2 vs 1.6.0)'
+            result="VERSION COMPARISON COMPLETE (10 cases, 12 pairs each; $previous_version vs 1.6.1)"
         else
             result='FAILED (missing or inconsistent version windows)'
+            failed=1
+        fi
+    elif [[ $mode == --overflow-bench ]]; then
+        if complete_overflow "$out"; then
+            result='OVERFLOW BENCH COMPLETE (3 pools, 2 server delays, 9 rounds)'
+        else
+            result='FAILED (missing or inconsistent overflow windows)'
             failed=1
         fi
     elif [[ $mode == --lease-gc || $mode == --lease-profile ]]; then

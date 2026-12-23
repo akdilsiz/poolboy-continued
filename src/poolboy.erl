@@ -53,6 +53,13 @@
     overflow = 0 :: non_neg_integer(),
     max_overflow = 10 :: non_neg_integer(),
     strategy = lifo :: lifo | fifo,
+    %% Whether the pool may start before all of its workers have.
+    initial_start = required :: required | optional,
+    %% 0 retires a returned overflow worker at once.
+    overflow_ttl = 0 :: non_neg_integer(),
+    %% Runs only with overflow_ttl while there is overflow to give back: the
+    %% timer, the idle workers now and the fewest idle since it was armed.
+    shrink = none :: none | {reference(), non_neg_integer(), non_neg_integer()},
     repair = none :: none | {retry, reference(), repair_budget()} | {paused, integer()}
 }).
 
@@ -202,12 +209,21 @@ init([{size, Size} | Rest], WorkerArgs, State) when is_integer(Size) ->
     init(Rest, WorkerArgs, State#state{size = Size});
 init([{max_overflow, MaxOverflow} | Rest], WorkerArgs, State) when is_integer(MaxOverflow) ->
     init(Rest, WorkerArgs, State#state{max_overflow = MaxOverflow});
+%% An unknown value keeps the default, so it cannot allow a degraded start.
+init([{initial_start, InitialStart} | Rest], WorkerArgs, State)
+  when InitialStart =:= required; InitialStart =:= optional ->
+    init(Rest, WorkerArgs, State#state{initial_start = InitialStart});
+%% Any other value leaves the option off, like a non-integer size.
+init([{overflow_ttl, Ttl} | Rest], WorkerArgs, State) when is_integer(Ttl), Ttl >= 0 ->
+    init(Rest, WorkerArgs, State#state{overflow_ttl = Ttl});
 init([{strategy, lifo} | Rest], WorkerArgs, State) ->
     init(Rest, WorkerArgs, State#state{strategy = lifo});
 init([{strategy, fifo} | Rest], WorkerArgs, State) ->
     init(Rest, WorkerArgs, State#state{strategy = fifo});
 init([_ | Rest], WorkerArgs, State) ->
     init(Rest, WorkerArgs, State);
+init([], _WorkerArgs, #state{initial_start = optional, size = Size} = State) ->
+    {ok, start_available(Size, State#state{workers = queue:new()})};
 init([], _WorkerArgs, #state{size = Size, supervisor = Sup} = State) ->
     Workers = prepopulate(Size, Sup),
     {ok, State#state{workers = Workers}}.
@@ -268,7 +284,7 @@ handle_call({checkout, CRef, Block}, {FromPid, _} = From, State0) ->
         {{value, Pid},  Left} ->
             MRef = erlang:monitor(process, FromPid),
             true = ets:insert(Monitors, {Pid, CRef, MRef}),
-            {reply, Pid, State#state{workers = Left}};
+            {reply, Pid, track_idle(State#state{workers = Left}, -1)};
         {empty, _Left} when MaxOverflow > 0, Overflow < MaxOverflow ->
             case start_worker(Sup) of
                 {ok, Pid} ->
@@ -336,6 +352,8 @@ handle_call(_Msg, _From, State) ->
 
 handle_info({timeout, Ref, repair}, #state{repair = {retry, Ref, Budget}} = State) ->
     {noreply, repair_worker(State, Budget)};
+handle_info({timeout, Ref, shrink}, #state{shrink = {Ref, _, Unused}} = State) ->
+    {noreply, shrink_overflow(State, Unused)};
 handle_info({'DOWN', MRef, _, _, _}, State) when is_reference(MRef) ->
     case ets:match(State#state.monitors, {'$1', '_', MRef}) of
         [[Pid]] ->
@@ -358,7 +376,8 @@ handle_info({'EXIT', Pid, _Reason}, State) ->
             case queue:member(Pid, State#state.workers) of
                 true ->
                     W = filter_worker_by_pid(Pid, State#state.workers),
-                    {noreply, handle_lost_worker(State#state{workers = W})};
+                    Next = track_idle(State#state{workers = W}, -1),
+                    {noreply, handle_lost_worker(Next)};
                 false ->
                     {noreply, State}
             end
@@ -369,6 +388,7 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, State) ->
     ok = cancel_repair_timer(State),
+    ok = cancel_shrink_timer(State),
     Workers = queue:to_list(State#state.workers),
     ok = lists:foreach(fun (W) -> unlink(W) end, Workers),
     true = exit(State#state.supervisor, shutdown),
@@ -407,6 +427,21 @@ start_worker(Sup) ->
             {error, worker_start_ignored};
         {error, _} = Error ->
             Error
+    end.
+
+%% Stop at the first failure, so that slow failures do not add up. It counts as
+%% the first refused attempt of an ordinary repair, which fills the other slots.
+-spec start_available(integer(), #state{}) -> #state{}.
+start_available(N, State) when N < 1 ->
+    State;
+start_available(N, State) ->
+    case start_worker(State#state.supervisor) of
+        {ok, Pid} ->
+            Workers = queue:in(Pid, State#state.workers),
+            start_available(N - 1, State#state{workers = Workers});
+        {error, _} ->
+            [Delay | Rest] = ?REPAIR_DELAYS,
+            schedule_repair(State, Delay, Rest)
     end.
 
 get_worker_with_strategy(Workers, fifo) ->
@@ -460,6 +495,8 @@ handle_checkin(Pid, State) ->
         %% slots back before it starts a worker.
         {empty, _} when Overflow > 0, State#state.repair =/= none ->
             handle_checkin(Pid, release_unclaimed_overflow(State, 1));
+        {empty, Empty} when Overflow > 0, State#state.overflow_ttl > 0 ->
+            keep_overflow_worker(Pid, State#state{waiting = Empty});
         {empty, Empty} when Overflow > 0 ->
             ok = dismiss_worker(Sup, Pid),
             State#state{waiting = Empty, overflow = Overflow - 1};
@@ -467,6 +504,60 @@ handle_checkin(Pid, State) ->
             Workers = queue:in(Pid, State#state.workers),
             State#state{workers = Workers, waiting = Empty, overflow = 0}
     end.
+
+%% The worker stays idle and keeps its overflow claim. The first one kept
+%% starts the timer.
+-spec keep_overflow_worker(pid(), #state{}) -> #state{}.
+keep_overflow_worker(Pid, State) ->
+    Next = State#state{workers = queue:in(Pid, State#state.workers)},
+    case Next#state.shrink of
+        none -> schedule_shrink(Next);
+        _ -> track_idle(Next, 1)
+    end.
+
+%% Counting along keeps checkout from measuring the queue on every call.
+-spec track_idle(#state{}, -1 | 1) -> #state{}.
+track_idle(#state{shrink = none} = State, _Change) ->
+    State;
+track_idle(#state{shrink = {Ref, Idle, Fewest}} = State, Change) ->
+    State#state{shrink = {Ref, Idle + Change, min(Fewest, Idle + Change)}}.
+
+-spec schedule_shrink(#state{}) -> #state{}.
+schedule_shrink(State) ->
+    Ref = erlang:start_timer(State#state.overflow_ttl, self(), shrink),
+    Idle = queue:len(State#state.workers),
+    State#state{shrink = {Ref, Idle, Idle}}.
+
+%% Workers that stayed idle for the whole period were not needed. The front of
+%% the queue has been idle longest, whichever end the strategy takes from.
+-spec shrink_overflow(#state{}, non_neg_integer()) -> #state{}.
+shrink_overflow(State, Unused) ->
+    #state{supervisor = Sup, workers = Workers, overflow = Overflow} = State,
+    Count = min(Unused, Overflow),
+    {Retired, Kept} = queue:split(Count, Workers),
+    ok = lists:foreach(fun(Pid) -> ok = dismiss_worker(Sup, Pid) end,
+                       queue:to_list(Retired)),
+    Next = State#state{workers = Kept, overflow = Overflow - Count, shrink = none},
+    case Next#state.overflow of
+        0 -> Next;
+        _ -> schedule_shrink(Next)
+    end.
+
+%% Once lost slots used up the overflow, the timer has nothing to give back.
+-spec stop_spent_shrink(#state{}) -> #state{}.
+stop_spent_shrink(#state{overflow = 0} = State) ->
+    ok = cancel_shrink_timer(State),
+    State#state{shrink = none};
+stop_spent_shrink(State) ->
+    State.
+
+%% A message already in the mailbox no longer matches any stored reference.
+-spec cancel_shrink_timer(#state{}) -> ok.
+cancel_shrink_timer(#state{shrink = {Ref, _, _}}) ->
+    _ = erlang:cancel_timer(Ref),
+    ok;
+cancel_shrink_timer(_State) ->
+    ok.
 
 %% The one path for a lost worker, already removed from the idle queue or the
 %% lease table. Losing another one must not reset a running retry budget.
@@ -492,7 +583,8 @@ release_unclaimed_overflow(State, Returning) ->
         true ->
             Missing = missing_workers(State) - Returning,
             Released = min(State#state.overflow, max(Missing, 0)),
-            Next = State#state{overflow = State#state.overflow - Released},
+            Left = State#state.overflow - Released,
+            Next = stop_spent_shrink(State#state{overflow = Left}),
             case Missing =< Released of
                 true ->
                     ok = cancel_repair_timer(Next),
@@ -615,14 +707,11 @@ refill_after_pause(#state{repair = {paused, _}} = State) ->
 refill_after_pause(State) ->
     State.
 
-state_name(State = #state{overflow = Overflow}) when Overflow < 1 ->
-    #state{max_overflow = MaxOverflow, workers = Workers} = State,
-    case queue:len(Workers) == 0 of
+%% Idle workers come first: with overflow_ttl some stay idle above size.
+state_name(#state{overflow = Overflow, max_overflow = MaxOverflow, workers = Workers}) ->
+    case queue:is_empty(Workers) of
+        false -> ready;
         true when MaxOverflow < 1 -> full;
-        true -> overflow;
-        false -> ready
-    end;
-state_name(#state{overflow = MaxOverflow, max_overflow = MaxOverflow}) ->
-    full;
-state_name(_State) ->
-    overflow.
+        true when Overflow =:= MaxOverflow -> full;
+        true -> overflow
+    end.

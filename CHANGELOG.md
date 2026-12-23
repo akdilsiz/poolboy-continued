@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.6.1
+
+Two new pool options. Both are off by default, and without them the pool
+behaves as in 1.6.0. Restart the pool to upgrade; hot upgrades are not
+supported.
+
+### Added
+
+- `overflow_ttl` keeps a returned worker for a while when the pool is above its
+  base size, instead of stopping it at once. This helps when the load stays just
+  above `size` and starting a worker is expensive, for example because it opens
+  a connection.
+- `initial_start` with the value `optional` lets the pool start even if some of
+  its initial workers cannot. The pool then retries as it does for a lost
+  worker, and `health/1` shows how many are missing.
+
 ## 1.6.0
 
 First release of Poolboy Continued, compared with Poolboy 1.5.2. The Hex

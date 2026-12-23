@@ -114,7 +114,7 @@ run_suite() {
         old_digest=$(cd "$previous" && sha256sum "${sources[@]}" | sha256sum)
         new_digest=$(sha256sum "${sources[@]}" | sha256sum)
         [[ ${old_digest%% *} == 1d5a3d8f65dfd2d97c5d2d53cb0d17a4c53d6dcd187a7f9888a7962aec9d0d68 &&
-           ${new_digest%% *} == f5038aeb7a82eb18daad13f925f65e5ae6bea51c89607713c675a7b3eabd29d7 ]] || {
+           ${new_digest%% *} == aec8ada26645d6517e6f5b933e4d1cc324489db68c99837e4dd194f16476af94 ]] || {
             echo 'TRANSITION SOURCE MISMATCH'; exit 1;
         }
         echo "TRANSITION_SOURCE old=${old_digest%% *} candidate=${new_digest%% *}"
@@ -193,7 +193,7 @@ run_suite() {
         local phase dir vsn
         for phase in initial upgrade rollback; do
             if [[ $phase == upgrade ]]; then
-                dir=$ebin; vsn=1.6.0
+                dir=$ebin; vsn=1.6.1
             else
                 dir="$previous/ebin"; vsn=1.5.2
             fi
@@ -215,7 +215,7 @@ run_suite() {
         for ((round=1; round<=12; round++)); do
             for ((offset=0; offset<10; offset++)); do
                 index=$(( (offset + round - 1) % 10 + 1 ))
-                if (( (round + index) % 2 )); then builds=(1.5.2 1.6.0); else builds=(1.6.0 1.5.2); fi
+                if (( (round + index) % 2 )); then builds=(1.5.2 1.6.1); else builds=(1.6.1 1.5.2); fi
                 for build in "${builds[@]}"; do
                     dir=$ebin
                     if [[ $build == 1.5.2 ]]; then dir="$previous/ebin"; fi
@@ -342,7 +342,7 @@ mask() {
 # A summary from an older test build must not satisfy the current gate.
 complete_eunit() {
     local file=$1 count=$2 name
-    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 114 )) || return 1
+    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 149 )) || return 1
     grep -qx 'COMPILE PASSED' "$file" || return 1
     grep -qx 'EUNIT COMPLETED' "$file" || return 1
     for name in fifo_replacement_order lifo_replacement_order \
@@ -405,7 +405,7 @@ complete_versions() {
             if (active || done) bad=1
             active=1; round=int(n/20)+1
             idx=(int((n%20)/2)+round-1)%10+1
-            build=((round+idx+n)%2 ? "1.5.2" : "1.6.0")
+            build=((round+idx+n)%2 ? "1.5.2" : "1.6.1")
             key="build=" build " round=" round " case=" idx
             if ($0 != "VERSION_START " key) bad=1
         }
@@ -491,14 +491,14 @@ for v in "${targets[@]}"; do
         fi
     elif [[ $mode == --transition ]]; then
         if grep -qx 'TRANSITION COMPLETED' "$out" && [[ $(grep -c '^TRANSITION_OK ' "$out") == 3 ]]; then
-            result='TRANSITION PASS (1.5.2 -> 1.6.0 -> 1.5.2)'
+            result='TRANSITION PASS (1.5.2 -> 1.6.1 -> 1.5.2)'
         else
             result='FAILED (incomplete transition)'
             failed=1
         fi
     elif [[ $mode == --version-compare ]]; then
         if complete_versions "$out"; then
-            result='VERSION COMPARISON COMPLETE (10 cases, 12 pairs each; 1.5.2 vs 1.6.0)'
+            result='VERSION COMPARISON COMPLETE (10 cases, 12 pairs each; 1.5.2 vs 1.6.1)'
         else
             result='FAILED (missing or inconsistent version windows)'
             failed=1

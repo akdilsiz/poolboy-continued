@@ -54,9 +54,9 @@ run_suite() {
     shift 6
     if [[ $rebar_version == bundled ]]; then
         mkdir -p "$HOME"
-        [[ -f /sys/fs/cgroup/cgroup.controllers ]] && grep -qx '0::/' /proc/self/cgroup || {
-            echo 'A private cgroup v2 root is required'; exit 1;
-        }
+        if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]] || ! grep -qx '0::/' /proc/self/cgroup; then
+            echo 'A private cgroup v2 root is required'; exit 1
+        fi
         for file in cpu.stat memory.current; do
             [[ -r /sys/fs/cgroup/$file ]] || { echo "Missing counter: $file"; exit 1; }
         done

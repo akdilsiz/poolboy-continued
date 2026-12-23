@@ -12,14 +12,12 @@ existing Poolboy callers.
 
 ## Using this fork
 
-The first planned Hex release is `poolboy_continued` **1.6.0**. The OTP
-application remains `poolboy`, so Erlang callers still use
-`poolboy:checkout/1` and `poolboy:transaction/2`.
+The Hex package is `poolboy_continued`. The OTP application remains
+`poolboy`, so Erlang callers still use `poolboy:checkout/1` and
+`poolboy:transaction/2`.
 
-Until that release is published, pin a revision of
-[this repository](https://github.com/akdilsiz/poolboy-continued) in your
-build. Once 1.6.0 is published, use this entry in the `deps` list of your
-application's `rebar.config`:
+With Rebar3, use this entry in the `deps` list of your application's
+`rebar.config`:
 
 ```erlang
 {poolboy, "1.6.0", {pkg, poolboy_continued}}
@@ -213,7 +211,7 @@ exit.
 
 ## Lease API benchmark
 
-The [opt-in benchmark](test/poolboy_lease_bench.erl) compares PID-only
+The [opt-in benchmark](https://github.com/akdilsiz/poolboy-continued/blob/master/test/poolboy_lease_bench.erl) compares PID-only
 returns with reference-based returns **in the same build**. Its purpose is
 to measure the cost of identifying a lease, not to assume a speedup.
 
@@ -224,8 +222,10 @@ lower in all four rounds. Across the 24 equally weighted comparisons the
 median throughput change was **-3.59%**, and the median cycle p99
 change was **+5.74%**. These are descriptive results from one
 synthetic run, not an estimate of application performance.
+The run predates the final worker recovery changes in 1.6.0 and was not
+repeated.
 
-The [matrix runner](scripts/test-matrix.sh) uses `--lease-bench` for this
+The [matrix runner](https://github.com/akdilsiz/poolboy-continued/blob/master/scripts/test-matrix.sh) uses `--lease-bench` for this
 workload, separately from EUnit. Each runtime runs four paired rounds per
 scenario and strategy. API order alternates between rounds. Each sample
 uses a fresh pool, 4,096 warmup cycles and 65,536 measured cycles.
@@ -273,8 +273,9 @@ measure the effect of the implementation change on existing clients.
 | [src/poolboy_sup.erl](src/poolboy_sup.erl) | Starts and stops individual worker processes under supervision. |
 | [src/poolboy_worker.erl](src/poolboy_worker.erl) | Startup contract for application-provided workers. |
 | [src/poolboy.app.src](src/poolboy.app.src) | OTP application metadata. |
-| [test/](test/) | EUnit cases, a test worker and conditional EQC properties. |
-| [Makefile](Makefile) | Rebar3 entry points for compilation, EUnit, EQC and Dialyzer. |
+| [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and conditional EQC properties. |
+| [CHANGELOG.md](CHANGELOG.md) | Changes in each release and notes for upgrading. |
+| [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, EQC and Dialyzer. |
 
 ## Thanks
 

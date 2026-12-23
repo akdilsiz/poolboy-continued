@@ -11,7 +11,7 @@ test:
 	@$(REBAR) eunit
 
 qc: compile
-	@$(REBAR) as qc eqc
+	@$(REBAR) as qc eunit --module=poolboy_proper
 
 clean:
 	@$(REBAR) clean

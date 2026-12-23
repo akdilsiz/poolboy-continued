@@ -304,9 +304,9 @@ measure the effect of the implementation change on existing clients.
 | [src/poolboy_sup.erl](src/poolboy_sup.erl) | Starts and stops individual worker processes under supervision. |
 | [src/poolboy_worker.erl](src/poolboy_worker.erl) | Startup contract for application-provided workers. |
 | [src/poolboy.app.src](src/poolboy.app.src) | OTP application metadata. |
-| [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and conditional EQC properties. |
+| [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and PropEr properties. |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release and notes for upgrading. |
-| [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, EQC and Dialyzer. |
+| [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, PropEr and Dialyzer. |
 
 ## Thanks
 

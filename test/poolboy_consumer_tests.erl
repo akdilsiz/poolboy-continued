@@ -370,9 +370,9 @@ retire_and_await(Pool, Worker) ->
         erlang:trace(Pool, false, ['receive'])
     end.
 
-%% The idle queue, oldest first.
+%% The idle workers, next to be handed out first.
 idle_workers(Pool) ->
-    queue:to_list(gen_server:call(Pool, get_avail_workers, 1000)).
+    gen_server:call(Pool, get_avail_workers, 1000).
 
 %% Same probe as get_monitors/1 in poolboy_tests, which does not export it.
 process_monitors(Pool) ->

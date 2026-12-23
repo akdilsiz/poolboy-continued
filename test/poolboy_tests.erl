@@ -295,7 +295,7 @@ release_start_gate(Counter, Attempt, Sup) ->
 
 %% Kill only the idle worker, or have a separate borrower request overflow.
 trigger_start(idle_replacement, Pool, Held) ->
-    [Idle] = queue:to_list(pool_call(Pool, get_avail_workers)),
+    [Idle] = pool_call(Pool, get_avail_workers),
     ?assertNotEqual(Held, Idle),
     Ref = monitor(process, Idle),
     exit(Idle, kill),
@@ -330,7 +330,7 @@ trigger_start(Path, Pool, _Held) ->
 verify_attempt(idle_replacement, control, {retired, Old}, {ok, New}, Pool, Held) ->
     ?assertNotEqual(Old, New),
     ?assertNotEqual(Held, New),
-    [New] = queue:to_list(pool_call(Pool, get_avail_workers)),
+    [New] = pool_call(Pool, get_avail_workers),
     ok = gen_server:call(New, ping, 1000);
 verify_attempt(_, control, {borrowed, Worker}, {ok, Worker}, _, Held) ->
     ?assertNotEqual(Held, Worker);
@@ -500,7 +500,7 @@ with_shutdown_probe_pool(RejectStarts, Run) ->
             Extra = Run(Pool, Sup, Base, Counter),
             %% The same sender's calls fence its final asynchronous checkin.
             Idle = gen_server:call(Pool, get_avail_workers, 1000),
-            ?assertEqual([Base], queue:to_list(Idle)),
+            ?assertEqual([Base], Idle),
             [{_, Base, worker, _}] = gen_server:call(Pool, get_all_workers, 1000),
             ok = gen_server:call(Pool, stop, 1000),
             lists:foreach(fun({Pid, Ref, Reason}) ->
@@ -547,7 +547,7 @@ fixed_repair_early_checkin_test() ->
         {Sup, {error, test_start_rejected}} = start_event(Counter, 3),
         {reply, {ready, 1, 0, 0}} = await_pool_reply(Status, 1000),
         {reply, Workers} = await_pool_reply(Idle, 1000),
-        ?assertEqual([Held], queue:to_list(Workers)),
+        ?assertEqual([Held], Workers),
         {Sup, {ok, Replacement}} = start_event(Counter, 4),
         ?assertNotEqual(Old, Replacement),
         ?assertNotEqual(Held, Replacement),
@@ -602,6 +602,35 @@ assert_checkout_order(Pool, Strategy, Older, Newer) ->
     ok = poolboy:checkin(Pool, Newer),
     ?assertEqual({ready, 2, 0, 0}, poolboy:status(Pool)),
     ?assertEqual([], get_monitors(Pool)).
+
+%% The list reply keeps the 1.5.2 shape: the next worker to hand out is first.
+fifo_idle_list_order_test() ->
+    check_idle_list_order(fifo).
+
+lifo_idle_list_order_test() ->
+    check_idle_list_order(lifo).
+
+%% Return out of checkout order, then let real checkouts confirm the reply.
+check_idle_list_order(Strategy) ->
+    Options = [{worker_module, poolboy_test_worker}, {size, 3},
+               {max_overflow, 0}, {strategy, Strategy}],
+    {ok, Pool} = poolboy:start(Options, []),
+    try
+        [A, B, C] = [poolboy:checkout(Pool, false, 1000) || _ <- lists:seq(1, 3)],
+        ok = poolboy:checkin(Pool, B),
+        ok = poolboy:checkin(Pool, A),
+        ok = poolboy:checkin(Pool, C),
+        Expected = case Strategy of
+            fifo -> [B, A, C];
+            lifo -> [C, A, B]
+        end,
+        ?assertEqual(Expected, pool_call(Pool, get_avail_workers)),
+        ?assertEqual(Expected,
+                     [poolboy:checkout(Pool, false, 1000) || _ <- Expected]),
+        ?assertEqual([], pool_call(Pool, get_avail_workers))
+    after
+        ok = pool_call(Pool, stop)
+    end.
 
 %% Both losses share one retry, and each replacement goes to the next waiter.
 fixed_repair_coalesces_losses_test() ->
@@ -827,7 +856,7 @@ lease_delegated_return_test() ->
             {ready, 1, 0, 1} = poolboy:status(Pool)
         end),
         normal = await_down(Delegate, Watch),
-        ?assertEqual([A], queue:to_list(pool_call(Pool, get_avail_workers))),
+        ?assertEqual([A], pool_call(Pool, get_avail_workers)),
         [{B, _}] = pool_call(Pool, get_all_monitors),
         ?assertEqual([{process, self()}], get_monitors(Pool)),
         ok = poolboy:checkin(Pool, B, RefB),
@@ -964,6 +993,51 @@ check_lease_waiter(Action) ->
         ok = pool_call(Pool, stop)
     end.
 
+%% A raw wildcard must not act as an ETS pattern against other callers' rows.
+lease_wildcard_messages_test() ->
+    check_wildcard_messages(lease).
+
+legacy_wildcard_messages_test() ->
+    check_wildcard_messages(legacy).
+
+%% Two holders, so a wildcard that reached ETS would match more than one row.
+check_wildcard_messages(Api) ->
+    {Pool, _} = start_probe_pool(2, 0, [], []),
+    try
+        Checkout = fun() ->
+            case Api of
+                legacy -> {poolboy:checkout(Pool, false, 1000), legacy};
+                lease -> poolboy:checkout_lease(Pool, false, 1000)
+            end
+        end,
+        Leases = [Checkout(), Checkout()],
+        Holders = lists:sort(pool_call(Pool, get_all_monitors)),
+        Monitors = get_monitors(Pool),
+        ?assertEqual(2, length(Holders)),
+
+        ok = gen_server:cast(Pool, {cancel_waiting, '_'}),
+        ok = gen_server:cast(Pool, {cancel_waiting, {lease, '_'}}),
+        Pool ! {'DOWN', '_', process, self(), forged},
+        %% The same sender's status call is handled after all three messages.
+        ?assertEqual({full, 0, 0, 2}, poolboy:status(Pool)),
+        ?assertEqual(Holders, lists:sort(pool_call(Pool, get_all_monitors))),
+        ?assertEqual(Monitors, get_monitors(Pool)),
+        ?assert(is_process_alive(Pool)),
+
+        lists:foreach(fun
+            ({Worker, legacy}) -> ok = poolboy:checkin(Pool, Worker);
+            ({Worker, Ref}) -> ok = poolboy:checkin(Pool, Worker, Ref)
+        end, Leases),
+        ?assertEqual({ready, 2, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual([], pool_call(Pool, get_all_monitors)),
+        ?assertEqual([], get_monitors(Pool))
+    after
+        case is_process_alive(Pool) of
+            true -> pool_call(Pool, stop);
+            false -> ok
+        end
+    end.
+
 %% Returning an idle worker twice must not create a second free slot.
 duplicate_idle_checkin_test() ->
     {Pool, Counter} = start_probe_pool(1, 0, [], []),
@@ -973,7 +1047,7 @@ duplicate_idle_checkin_test() ->
         ok = poolboy:checkin(Pool, Worker),
         ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
         ok = poolboy:checkin(Pool, Worker),
-        ?assertEqual([Worker], queue:to_list(pool_call(Pool, get_avail_workers))),
+        ?assertEqual([Worker], pool_call(Pool, get_avail_workers)),
         ?assertEqual([], get_monitors(Pool)),
         Worker = poolboy:checkout(Pool, false, 1000),
         ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
@@ -1042,7 +1116,7 @@ check_reassigned_return(Api) ->
                 legacy ->
                     %% The pool exposes the PID even though Next has not returned it.
                     ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
-                    ?assertEqual([Worker], queue:to_list(pool_call(Pool, get_avail_workers))),
+                    ?assertEqual([Worker], pool_call(Pool, get_avail_workers)),
                     ?assertEqual([], pool_call(Pool, get_all_monitors)),
                     ?assertEqual([], get_monitors(Pool)),
                     ?assert(is_process_alive(Next));
@@ -1059,7 +1133,7 @@ check_reassigned_return(Api) ->
             normal = await_down(Next, Watch)
         end,
         ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
-        ?assertEqual([Worker], queue:to_list(pool_call(Pool, get_avail_workers))),
+        ?assertEqual([Worker], pool_call(Pool, get_avail_workers)),
         ?assertEqual([], pool_call(Pool, get_all_monitors)),
         ?assertEqual([], get_monitors(Pool))
     after
@@ -1282,13 +1356,13 @@ transaction_timeout() ->
 pool_startup() ->
     %% Check basic pool operation.
     {ok, Pid} = new_pool(10, 5),
-    ?assertEqual(10, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(10, length(pool_call(Pid, get_avail_workers))),
     poolboy:checkout(Pid),
-    ?assertEqual(9, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(9, length(pool_call(Pid, get_avail_workers))),
     Worker = poolboy:checkout(Pid),
-    ?assertEqual(8, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(8, length(pool_call(Pid, get_avail_workers))),
     checkin_worker(Pid, Worker),
-    ?assertEqual(9, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(9, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(1, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
 
@@ -1296,23 +1370,23 @@ pool_overflow() ->
     %% Check that the pool overflows properly.
     {ok, Pid} = new_pool(5, 5),
     Workers = [poolboy:checkout(Pid) || _ <- lists:seq(0, 6)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(7, length(pool_call(Pid, get_all_workers))),
     [A, B, C, D, E, F, G] = Workers,
     checkin_worker(Pid, A),
     checkin_worker(Pid, B),
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, C),
     checkin_worker(Pid, D),
-    ?assertEqual(2, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, E),
     checkin_worker(Pid, F),
-    ?assertEqual(4, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(4, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, G),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(0, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1322,7 +1396,7 @@ pool_empty() ->
     %% overflow is enabled.
     {ok, Pid} = new_pool(5, 2),
     Workers = [poolboy:checkout(Pid) || _ <- lists:seq(0, 6)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(7, length(pool_call(Pid, get_all_workers))),
     [A, B, C, D, E, F, G] = Workers,
     Self = self(),
@@ -1347,18 +1421,18 @@ pool_empty() ->
     after
         500 -> ?assert(false)
     end,
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, C),
     checkin_worker(Pid, D),
-    ?assertEqual(2, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, E),
     checkin_worker(Pid, F),
-    ?assertEqual(4, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(4, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, G),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(0, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1368,7 +1442,7 @@ pool_empty_no_overflow() ->
     %% disabled.
     {ok, Pid} = new_pool(5, 0),
     Workers = [poolboy:checkout(Pid) || _ <- lists:seq(0, 4)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     [A, B, C, D, E] = Workers,
     Self = self(),
@@ -1393,14 +1467,14 @@ pool_empty_no_overflow() ->
     after
         500 -> ?assert(false)
     end,
-    ?assertEqual(2, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, C),
     checkin_worker(Pid, D),
-    ?assertEqual(4, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(4, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     checkin_worker(Pid, E),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(0, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1411,16 +1485,16 @@ worker_death() ->
     {ok, Pid} = new_pool(5, 2),
     Worker = poolboy:checkout(Pid),
     kill_worker(Worker),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     [A, B, C|_Workers] = [poolboy:checkout(Pid) || _ <- lists:seq(0, 6)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(7, length(pool_call(Pid, get_all_workers))),
     kill_worker(A),
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(6, length(pool_call(Pid, get_all_workers))),
     kill_worker(B),
     kill_worker(C),
-    ?assertEqual(1, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(1, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(4, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1432,9 +1506,9 @@ worker_death_while_full() ->
     {ok, Pid} = new_pool(5, 2),
     Worker = poolboy:checkout(Pid),
     kill_worker(Worker),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     [A, B|_Workers] = [poolboy:checkout(Pid) || _ <- lists:seq(0, 6)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(7, length(pool_call(Pid, get_all_workers))),
     Self = self(),
     spawn(fun() ->
@@ -1461,7 +1535,7 @@ worker_death_while_full() ->
         1000 -> ?assert(false)
     end,
     kill_worker(B),
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(6, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(6, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1473,9 +1547,9 @@ worker_death_while_full_no_overflow() ->
     {ok, Pid} = new_pool(5, 0),
     Worker = poolboy:checkout(Pid),
     kill_worker(Worker),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     [A, B, C|_Workers] = [poolboy:checkout(Pid) || _ <- lists:seq(0, 4)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     Self = self(),
     spawn(fun() ->
@@ -1501,10 +1575,10 @@ worker_death_while_full_no_overflow() ->
         1000 -> ?assert(false)
     end,
     kill_worker(B),
-    ?assertEqual(1, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(1, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     kill_worker(C),
-    ?assertEqual(2, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(3, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
@@ -1514,7 +1588,7 @@ pool_full_nonblocking_no_overflow() ->
     %% option to use non-blocking checkouts is used.
     {ok, Pid} = new_pool(5, 0),
     Workers = [poolboy:checkout(Pid) || _ <- lists:seq(0, 4)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(full, poolboy:checkout(Pid, false)),
     ?assertEqual(full, poolboy:checkout(Pid, false)),
@@ -1529,7 +1603,7 @@ pool_full_nonblocking() ->
     %% option to use non-blocking checkouts is used.
     {ok, Pid} = new_pool(5, 5),
     Workers = [poolboy:checkout(Pid) || _ <- lists:seq(0, 9)],
-    ?assertEqual(0, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(0, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(10, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(full, poolboy:checkout(Pid, false)),
     A = hd(Workers),
@@ -1550,17 +1624,17 @@ owner_death() ->
         receive after 500 -> exit(normal) end
     end),
     timer:sleep(1000),
-    ?assertEqual(5, queue:len(pool_call(Pid, get_avail_workers))),
+    ?assertEqual(5, length(pool_call(Pid, get_avail_workers))),
     ?assertEqual(5, length(pool_call(Pid, get_all_workers))),
     ?assertEqual(0, length(pool_call(Pid, get_all_monitors))),
     ok = pool_call(Pid, stop).
 
 checkin_after_exception_in_transaction() ->
     {ok, Pool} = new_pool(2, 0),
-    ?assertEqual(2, queue:len(pool_call(Pool, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pool, get_avail_workers))),
     Tx = fun(Worker) ->
         ?assert(is_pid(Worker)),
-        ?assertEqual(1, queue:len(pool_call(Pool, get_avail_workers))),
+        ?assertEqual(1, length(pool_call(Pool, get_avail_workers))),
         throw(it_on_the_ground),
         ?assert(false)
     end,
@@ -1569,7 +1643,7 @@ checkin_after_exception_in_transaction() ->
     catch
         throw:it_on_the_ground -> ok
     end,
-    ?assertEqual(2, queue:len(pool_call(Pool, get_avail_workers))),
+    ?assertEqual(2, length(pool_call(Pool, get_avail_workers))),
     ok = pool_call(Pool, stop).
 
 pool_returns_status() ->

@@ -205,7 +205,12 @@ handle_cast({checkin, Pid}, State) ->
 handle_cast({checkin, Pid, Ref}, State) when is_reference(Ref) ->
     {noreply, return_worker(Pid, {lease, Ref}, State)};
 
-handle_cast({cancel_waiting, CRef}, State) ->
+%% Request keys and monitor refs go into ETS match patterns, where a raw '_'
+%% would match other callers' rows. Only the shapes the pool issues may pass.
+handle_cast({cancel_waiting, CRef}, State)
+  when is_reference(CRef);
+       tuple_size(CRef) =:= 2, element(1, CRef) =:= lease,
+       is_reference(element(2, CRef)) ->
     case ets:match(State#state.monitors, {'$1', CRef, '$2'}) of
         [[Pid, MRef]] ->
             demonitor(MRef, [flush]),
@@ -280,9 +285,15 @@ handle_call(status, _From, State) ->
            overflow = Overflow} = State,
     StateName = state_name(State),
     {reply, {StateName, queue:len(Workers), Overflow, ets:info(Monitors, size)}, State};
+%% Undocumented, but 1.5.2 callers got a list with the next worker first, so
+%% the internal queue must not leak into the reply.
 handle_call(get_avail_workers, _From, State) ->
-    Workers = State#state.workers,
-    {reply, Workers, State};
+    #state{workers = Workers, strategy = Strategy} = State,
+    Idle = case Strategy of
+        fifo -> queue:to_list(Workers);
+        lifo -> lists:reverse(queue:to_list(Workers))
+    end,
+    {reply, Idle, State};
 handle_call(get_all_workers, _From, State) ->
     Sup = State#state.supervisor,
     WorkerList = supervisor:which_children(Sup),
@@ -299,7 +310,7 @@ handle_call(_Msg, _From, State) ->
 
 handle_info({timeout, Ref, repair}, #state{repair = {retry, Ref, Delays}} = State) ->
     {noreply, repair_worker(State, Delays)};
-handle_info({'DOWN', MRef, _, _, _}, State) ->
+handle_info({'DOWN', MRef, _, _, _}, State) when is_reference(MRef) ->
     case ets:match(State#state.monitors, {'$1', '_', MRef}) of
         [[Pid]] ->
             true = ets:delete(State#state.monitors, Pid),

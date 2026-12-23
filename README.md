@@ -155,6 +155,16 @@ the back instead of the front. Do not rely on a specific worker being next.
 example, `{ready, 5, 0, 0}` means five idle workers and no outstanding
 leases. The last field is not the number of waiting callers.
 
+`poolboy:health(Pool)` tells you whether workers are missing, which
+`status/1` does not show:
+
+```erlang
+#{state := ok, missing := 0} = poolboy:health(db_pool).
+```
+
+`state` is `ok`, `repairing` (the pool is retrying) or `paused` (the retries
+failed). `missing` is the number of workers the pool still has to replace.
+
 ## When a worker cannot start
 
 If an overflow worker fails to start, only the caller that requested it
@@ -163,20 +173,34 @@ other leases stay, and `transaction/3` does not run its callback. Each such
 checkout makes one synchronous start attempt; overflow starts have no
 cooldown.
 
-A fixed pool (`max_overflow` is `0`) tries to replace a lost worker at once.
-If that start fails, it retries after 100, 500 and 2000 ms. When those fail
-too, the pool stays up with fewer workers, and `status/1` can still say
-`ready`. A later checkout that finds no idle worker may start one worker, at
-most once every 5 seconds, so the pool refills one worker at a time, on
-demand.
+When a worker is lost, the pool replaces it at once. A worker above the base
+size is replaced only if a caller is waiting. If the replacement cannot
+start, the pool and all other leases stay, and the pool retries after 100,
+500 and 2000 ms. Waiting callers keep their place and their own timeout.
+
+If the retries fail too, the pool logs one warning, without the start reason,
+and stays up with fewer workers. `status/1` can still say `ready`; use
+`health/1` to see the difference. From then on, new workers start on demand:
+
+- With a free overflow slot, a checkout that finds no idle worker starts one
+  for its caller, as described above.
+- Without one, such a checkout may start a missing worker, at most once every
+  5 seconds. If that succeeds, the pool starts the other missing workers
+  100 ms apart and pauses again at the first failure.
 
 When no worker is left and the retries are used up, blocking checkouts exit
 with `worker_start_failed` unless a new start attempt is due and succeeds.
 A non-blocking checkout can return `full` even though no worker is alive.
 
-A failed start can still stop the pool in two cases: while the initial
-workers are being started, and when a pool with `max_overflow` above `0`
-must replace a lost worker. Supervise the pool.
+A worker's `start_link/1` may also return `{ok, Pid, Info}`; the pool ignores
+`Info`. `ignore` counts as a failed start.
+
+A failed start still stops the pool while the initial workers are being
+started. Supervise the pool.
+
+When upgrading from 1.5.2, note that a failed replacement used to stop the
+pool, so its supervisor restarted it. The pool now stays up. If you used that
+restart as an alarm, watch `health/1` or the warning instead.
 
 A worker that is dying can still be lent until the pool has processed its
 exit.

@@ -696,6 +696,9 @@ fixed_repair_pauses_with_a_live_worker_test() ->
         1 = erlang:trace(Pool, true, ['receive']),
         try
             {DeadCaller, DeadRef} = start_blocking_checkout(Pool),
+            %% The trace shows arrival, not handling. Let the pool monitor the
+            %% caller before it dies, or a slow pool gets noproc, not killed.
+            ?assertEqual({full, 0, 0, 1}, poolboy:status(Pool)),
             exit(DeadCaller, kill),
             killed = await_down(DeadCaller, DeadRef),
             await_pool_caller_down(Pool, DeadCaller),

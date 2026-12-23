@@ -672,7 +672,7 @@ fixed_repair_coalesces_losses_test() ->
 
 %% Exhaustion keeps the healthy lease usable and turns starts into probes.
 fixed_repair_pauses_with_a_live_worker_test() ->
-    with_fixed_repair_pool([3, 4, 5, 6, 7], [], fun(Pool, Sup, Counter) ->
+    with_fixed_repair_pool([3, 4, 5, 6, 7, 9], [], fun(Pool, Sup, Counter) ->
         Held = poolboy:checkout(Pool),
         [{Held, Lease}] = pool_call(Pool, get_all_monitors),
         trigger_start(idle_replacement, Pool, Held),
@@ -724,16 +724,18 @@ fixed_repair_pauses_with_a_live_worker_test() ->
 
         expire_repair_pause(Pool),
         First = poolboy:checkout(Pool, false, 1000),
-        {Sup, {ok, First}, StartedAt} = timed_start_event(Counter, 8, 1000),
-        assert_paused_until(Pool, StartedAt),
+        {Sup, {ok, First}} = start_event(Counter, 8),
+        %% A successful probe continues with the next slot. Its refusal pauses.
+        {Sup, {error, test_start_rejected}, FollowedAt} = timed_start_event(Counter, 9, 1000),
+        assert_paused_until(Pool, FollowedAt),
         ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
-        ?assertEqual(8, atomics:get(Counter, 1)),
+        ?assertEqual(9, atomics:get(Counter, 1)),
 
         %% Nonblocking demand can trigger a probe, but cannot jump the queue.
         Queued = queue_checkout(Pool),
         expire_repair_pause(Pool),
         ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
-        {Sup, {ok, Second}} = start_event(Counter, 9),
+        {Sup, {ok, Second}} = start_event(Counter, 10),
         {reply, Second} = await_pool_reply(Queued, 1000),
         ?assertNotEqual(First, Second),
         ?assertEqual(none, repair_state(Pool)),
@@ -2011,6 +2013,55 @@ check_real_probe_pause() ->
         ?assertEqual(none, repair_state(Pool))
     end).
 
+%% After a successful probe the other missing slots are filled one by one.
+probe_refills_remaining_slots_test() ->
+    with_empty_paused_pool([4, 5, 6, 7], fun(Pool, Sup, Counter) ->
+        expire_repair_pause(Pool),
+        Worker = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Worker}, ProbedAt} = timed_start_event(Counter, 8, 1000),
+        {Sup, {ok, _}, SecondAt} = timed_start_event(Counter, 9, 1000),
+        {Sup, {ok, _}, ThirdAt} = timed_start_event(Counter, 10, 1000),
+        ?assert(SecondAt - ProbedAt >= 99),
+        ?assert(ThirdAt - SecondAt >= 99),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual({ready, 2, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assertEqual(10, atomics:get(Counter, 1))
+    end).
+
+%% A refused follow-up pauses the pool again, with no further starts.
+probe_follow_up_refusal_pauses_test() ->
+    with_empty_paused_pool([4, 5, 6, 7, 9], fun(Pool, Sup, Counter) ->
+        expire_repair_pause(Pool),
+        Worker = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Worker}} = start_event(Counter, 8),
+        {Sup, {error, test_start_rejected}, RefusedAt} = timed_start_event(Counter, 9, 1000),
+        assert_paused_until(Pool, RefusedAt),
+        receive
+            {Counter, 10, Sup, _, _} -> error(unexpected_background_start)
+        after 250 -> ok
+        end,
+        ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+        ?assertEqual({full, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(9, atomics:get(Counter, 1))
+    end).
+
+%% A 3+0 pool that lost every worker and exhausted its retry series. The
+%% caller's script must refuse starts 4 to 7.
+with_empty_paused_pool(RejectStarts, Run) ->
+    with_probe_pool(3, 0, RejectStarts, [], fun(Pool, Sup, Counter) ->
+        [First | Rest] = pool_call(Pool, get_avail_workers),
+        kill_repair_worker(First),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 4),
+        lists:foreach(fun(Lost) -> kill_seen_by_pool(Pool, Lost) end, Rest),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 5),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 6),
+        {Sup, {error, test_start_rejected}, LastAt} = timed_start_event(Counter, 7, 2600),
+        assert_paused_until(Pool, LastAt),
+        ?assertEqual(#{state => paused, missing => 3}, poolboy:health(Pool)),
+        Run(Pool, Sup, Counter)
+    end).
+
 %% Like with_fixed_repair_pool for any shape with at least one base worker.
 with_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts, Run) ->
     {Pool, Counter} = start_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts),
@@ -2087,7 +2138,7 @@ expire_repair_pause(Pool) ->
         setelement(Last, State, {paused, erlang:monotonic_time(millisecond) - 1})
     end).
 
-%% A failed or partially successful probe sets a full cooldown, not a timer.
+%% A refused start after exhaustion sets a full cooldown, not a timer.
 assert_paused_until(Pool, AttemptAt) ->
     {paused, Until} = repair_state(Pool),
     ?assert(Until - AttemptAt >= 5000),

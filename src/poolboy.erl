@@ -504,7 +504,7 @@ cancel_repair_timer(_State) ->
     ok.
 
 %% A timer represents a missing slot, never an idle worker or a lease.
--spec repair_worker(#state{}, [pos_integer()] | probe) -> #state{}.
+-spec repair_worker(#state{}, [pos_integer()]) -> #state{}.
 repair_worker(State0, Budget) ->
     State = release_unclaimed_overflow(State0, 0),
     Missing = missing_workers(State),
@@ -516,7 +516,6 @@ repair_worker(State0, Budget) ->
             Next = handle_checkin(Pid, State),
             case Missing of
                 1 -> Next#state{repair = none};
-                _ when Budget =:= probe -> pause_repair(Next);
                 _ -> schedule_repair(Next, ?FIRST_RETRY, Budget)
             end;
         {error, _} ->
@@ -549,8 +548,9 @@ schedule_repair(State, Delay, Rest) ->
 pause_repair(State) ->
     Until = erlang:monotonic_time(millisecond) + ?PROBE_COOLDOWN,
     Paused = fail_stranded_waiters(State#state{repair = {paused, Until}}),
-    %% Warn once per exhausted series, not when a probe renews the pause, and
-    %% not when releasing unclaimed overflow left nothing to repair.
+    %% Warn once per ended retry series, the follow-ups of a probe included. A
+    %% refused probe only renews the pause, and releasing unclaimed overflow can
+    %% leave nothing to pause for.
     case {State#state.repair, Paused#state.repair} of
         {{retry, _, _}, {paused, _}} -> warn_paused(Paused);
         _ -> ok
@@ -589,12 +589,14 @@ fail_stranded_waiters(State) ->
 %% Serialize demand probes and keep idle checkouts independent of backoff.
 %% With a free overflow slot the checkout gets its own start, so a probe would
 %% try two starts for one caller.
+%% A probe has no retry budget: a refusal pauses at once. A success refills the
+%% remaining slots one by one, until the first refusal.
 -spec probe_if_due(integer(), #state{}) -> #state{}.
 probe_if_due(Until, State) ->
     case queue:is_empty(State#state.workers) andalso
          State#state.overflow >= State#state.max_overflow andalso
          erlang:monotonic_time(millisecond) >= Until of
-        true -> repair_worker(State, probe);
+        true -> repair_worker(State, []);
         false -> State
     end.
 

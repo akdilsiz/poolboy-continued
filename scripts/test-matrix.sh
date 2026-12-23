@@ -342,7 +342,7 @@ mask() {
 # A summary from an older test build must not satisfy the current gate.
 complete_eunit() {
     local file=$1 count=$2 name
-    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 104 )) || return 1
+    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 107 )) || return 1
     grep -qx 'COMPILE PASSED' "$file" || return 1
     grep -qx 'EUNIT COMPLETED' "$file" || return 1
     for name in fifo_replacement_order lifo_replacement_order \

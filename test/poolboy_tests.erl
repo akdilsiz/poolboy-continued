@@ -1845,6 +1845,101 @@ warnings_from(Pool) ->
     after 0 -> []
     end.
 
+%% The overflow worker dies after its return was sent, and the supervisor drops
+%% it before the pool handles that return. The supervisor still answers ok for
+%% the dead PID, and the pool ignores the late EXIT.
+return_before_exit_legacy_test() ->
+    check_return_before_exit(legacy).
+
+return_before_exit_lease_test() ->
+    check_return_before_exit(lease).
+
+return_before_exit_borrower_down_test() ->
+    check_return_before_exit(borrower_down).
+
+%% Hold the pool, so that the return is in its mailbox ahead of the EXIT.
+check_return_before_exit(Api) ->
+    with_probe_pool(1, 1, [], [], fun(Pool, Sup, Counter) ->
+        Base = poolboy:checkout(Pool),
+        [{Base, Lease}] = pool_call(Pool, get_all_monitors),
+        {Extra, Return} = borrow_overflow(Api, Pool),
+        {Sup, {ok, Extra}} = start_event(Counter, 2),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+
+        1 = erlang:trace(Pool, true, ['receive']),
+        ok = sys:suspend(Pool),
+        try
+            ok = Return(),
+            kill_repair_worker(Extra),
+            await_pool_worker_exit(Pool, Extra),
+            ok = await_child_removed(Sup, Extra, 1000)
+        after
+            ok = sys:resume(Pool),
+            erlang:trace(Pool, false, ['receive'])
+        end,
+
+        ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assert(is_process_alive(Sup)),
+        ?assertEqual([{Base, Lease}], pool_call(Pool, get_all_monitors)),
+        ?assertEqual([{process, self()}], get_monitors(Pool)),
+        ?assertMatch([{_, Base, worker, _}], pool_call(Pool, get_all_workers)),
+        ok = gen_server:call(Base, ping, 1000),
+
+        Next = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Next}} = start_event(Counter, 3),
+        ?assertNotEqual(Extra, Next),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        ?assertEqual(3, atomics:get(Counter, 1))
+    end).
+
+%% Take the overflow worker and give back the action that returns it. The
+%% action comes back once the return is in the held pool's mailbox.
+borrow_overflow(legacy, Pool) ->
+    Extra = poolboy:checkout(Pool),
+    {Extra, fun() ->
+        ok = poolboy:checkin(Pool, Extra),
+        await_pool_return(Pool, {checkin, Extra})
+    end};
+borrow_overflow(lease, Pool) ->
+    {Extra, Ref} = poolboy:checkout_lease(Pool, true, 1000),
+    {Extra, fun() ->
+        ok = poolboy:checkin(Pool, Extra, Ref),
+        await_pool_return(Pool, {checkin, Extra, Ref})
+    end};
+borrow_overflow(borrower_down, Pool) ->
+    Parent = self(),
+    {Borrower, Watch} = spawn_monitor(fun() ->
+        Parent ! {self(), poolboy:checkout(Pool)},
+        receive stop -> ok after 2000 -> error(missing_stop) end
+    end),
+    receive
+        {Borrower, Extra} ->
+            {Extra, fun() ->
+                exit(Borrower, kill),
+                killed = await_down(Borrower, Watch),
+                await_pool_caller_down(Pool, Borrower)
+            end}
+    after 1000 -> error(missing_checkout)
+    end.
+
+%% A traced cast is in the pool's mailbox ahead of anything sent afterwards.
+await_pool_return(Pool, Message) ->
+    receive
+        {trace, Pool, 'receive', {'$gen_cast', Message}} -> ok
+    after 1000 -> error(missing_return)
+    end.
+
+%% The pool is held, so ask its supervisor. The supervisor's own EXIT can still
+%% be on the way when the test already saw the worker's DOWN.
+await_child_removed(Sup, Worker, Attempts) when Attempts > 0 ->
+    case lists:keymember(Worker, 2, supervisor:which_children(Sup)) of
+        false -> ok;
+        true ->
+            receive after 1 -> ok end,
+            await_child_removed(Sup, Worker, Attempts - 1)
+    end.
+
 %% Stopping a full 1+1 pool ends the pool, its supervisor and both leased
 %% workers. The pool's monitors on the borrower end with the pool process.
 elastic_full_shutdown_test() ->

@@ -91,6 +91,36 @@ Checkin is asynchronous. A caller timeout does not cancel a request already
 sent to a worker. The worker must keep late replies separate from new work;
 do not automatically replay a write whose outcome is unknown.
 
+### Return a specific lease
+
+Use `checkout_lease/3` when a late return could refer to a worker that has
+already been reassigned. Keep the reference paired with its worker:
+
+```erlang
+case poolboy:checkout_lease(db_pool, false, 500) of
+    full ->
+        {error, busy};
+    {Worker, LeaseRef} ->
+        try
+            gen_server:call(Worker, {squery, <<"SELECT 1">>}, 2000)
+        after
+            poolboy:checkin(db_pool, Worker, LeaseRef)
+        end
+end.
+```
+
+Each successful checkout gets a fresh reference, even for the same caller
+and worker. A delegate can return the pair, but the pool still monitors the
+original borrower. `checkin/3` is asynchronous: `ok` does not confirm that
+the pool accepted the return. A stale reference, a different worker's
+reference or a PID-only return cannot release a reference-based lease.
+A reference identifies a checkout, not a user or a completed operation.
+
+Keep caller and manager versions matched. Drain and restart on upgrade and
+rollback. Do not retry a failed lease checkout through the PID-only API.
+`checkout/3`, `checkin/2` and `transaction/3` retain their original contract.
+A duplicate PID-only return can still release a later PID-only checkout.
+
 ## Pool options
 
 | Option | Default | Meaning |

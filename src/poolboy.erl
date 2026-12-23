@@ -53,6 +53,8 @@
     overflow = 0 :: non_neg_integer(),
     max_overflow = 10 :: non_neg_integer(),
     strategy = lifo :: lifo | fifo,
+    %% Whether the pool may start before all of its workers have.
+    initial_start = required :: required | optional,
     %% 0 retires a returned overflow worker at once.
     overflow_ttl = 0 :: non_neg_integer(),
     %% Runs only with overflow_ttl while there is overflow to give back: the
@@ -207,6 +209,10 @@ init([{size, Size} | Rest], WorkerArgs, State) when is_integer(Size) ->
     init(Rest, WorkerArgs, State#state{size = Size});
 init([{max_overflow, MaxOverflow} | Rest], WorkerArgs, State) when is_integer(MaxOverflow) ->
     init(Rest, WorkerArgs, State#state{max_overflow = MaxOverflow});
+%% An unknown value keeps the default, so it cannot allow a degraded start.
+init([{initial_start, InitialStart} | Rest], WorkerArgs, State)
+  when InitialStart =:= required; InitialStart =:= optional ->
+    init(Rest, WorkerArgs, State#state{initial_start = InitialStart});
 %% Any other value leaves the option off, like a non-integer size.
 init([{overflow_ttl, Ttl} | Rest], WorkerArgs, State) when is_integer(Ttl), Ttl >= 0 ->
     init(Rest, WorkerArgs, State#state{overflow_ttl = Ttl});
@@ -216,6 +222,8 @@ init([{strategy, fifo} | Rest], WorkerArgs, State) ->
     init(Rest, WorkerArgs, State#state{strategy = fifo});
 init([_ | Rest], WorkerArgs, State) ->
     init(Rest, WorkerArgs, State);
+init([], _WorkerArgs, #state{initial_start = optional, size = Size} = State) ->
+    {ok, start_available(Size, State#state{workers = queue:new()})};
 init([], _WorkerArgs, #state{size = Size, supervisor = Sup} = State) ->
     Workers = prepopulate(Size, Sup),
     {ok, State#state{workers = Workers}}.
@@ -419,6 +427,21 @@ start_worker(Sup) ->
             {error, worker_start_ignored};
         {error, _} = Error ->
             Error
+    end.
+
+%% Stop at the first failure, so that slow failures do not add up. It counts as
+%% the first refused attempt of an ordinary repair, which fills the other slots.
+-spec start_available(integer(), #state{}) -> #state{}.
+start_available(N, State) when N < 1 ->
+    State;
+start_available(N, State) ->
+    case start_worker(State#state.supervisor) of
+        {ok, Pid} ->
+            Workers = queue:in(Pid, State#state.workers),
+            start_available(N - 1, State#state{workers = Workers});
+        {error, _} ->
+            [Delay | Rest] = ?REPAIR_DELAYS,
+            schedule_repair(State, Delay, Rest)
     end.
 
 get_worker_with_strategy(Workers, fifo) ->

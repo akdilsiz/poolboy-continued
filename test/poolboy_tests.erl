@@ -2645,6 +2645,196 @@ expire_shrink(Pool) ->
     Pool ! {timeout, Ref, shrink},
     ok.
 
+%% Absent, required or unknown, a failed initial start still stops the pool.
+required_initial_start_test_() ->
+    [{Name, fun() -> check_required_initial_start(Options) end}
+     || {Name, Options} <- [{"absent", []},
+                            {"required", [{initial_start, required}]},
+                            {"unknown atom", [{initial_start, lazy}]},
+                            {"string", [{initial_start, "optional"}]}]].
+
+check_required_initial_start(PoolOptions) ->
+    Counter = atomics:new(1, []),
+    Args = [{start_probe, {self(), Counter, [2], []}}],
+    Options = [{worker_module, poolboy_test_worker},
+               {size, 3}, {max_overflow, 0} | PoolOptions],
+    {error, {{badmatch, {error, test_start_rejected}},
+             [{poolboy, new_worker, 1, _} | _]}} = poolboy:start(Options, Args),
+    {Sup, {ok, Worker}} = start_event(Counter, 1),
+    {Sup, {error, test_start_rejected}} = start_event(Counter, 2),
+    _ = await_down(Worker, monitor(process, Worker)),
+    ?assertEqual(2, atomics:get(Counter, 1)).
+
+%% Every start fails: the init attempt and the three retries, then the pause.
+optional_initial_start_without_workers_test_() ->
+    {timeout, 30, fun check_optional_start_without_workers/0}.
+
+check_optional_start_without_workers() ->
+    with_warning_log(fun() ->
+        with_optional_pool(2, 0, [1, 2, 3, 4], [], [], fun(Pool, Counter) ->
+            ?assertEqual(#{state => repairing, missing => 2}, poolboy:health(Pool)),
+            assert_retry_exhaustion(Pool, supervisor_of(Pool), Counter, 1),
+            ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+            ?assertEqual({full, 0, 0, 0}, poolboy:status(Pool)),
+            ?assertEqual([], pool_call(Pool, get_all_workers)),
+            ?assertEqual([], pool_call(Pool, get_all_monitors)),
+            ?assertEqual([], get_monitors(Pool)),
+            ?assertMatch([_], warnings_from(Pool))
+        end)
+    end).
+
+%% The second start fails, so init tries no third one and keeps the first.
+optional_initial_start_keeps_started_workers_test_() ->
+    {timeout, 30, fun check_optional_start_keeps_workers/0}.
+
+check_optional_start_keeps_workers() ->
+    with_optional_pool(3, 0, [2, 3, 4, 5], [], [], fun(Pool, Counter) ->
+        {Sup, {ok, First}} = start_event(Counter, 1),
+        First = poolboy:checkout(Pool, false, 1000),
+        ok = gen_server:call(First, ping, 1000),
+        ?assertEqual(#{state => repairing, missing => 2}, poolboy:health(Pool)),
+
+        %% Spacing from start 2 shows that start 3 came from the retry timer.
+        assert_retry_exhaustion(Pool, Sup, Counter, 2),
+        ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+        ok = poolboy:checkin(Pool, First),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+        ?assertMatch([{_, First, worker, _}], pool_call(Pool, get_all_workers))
+    end).
+
+optional_initial_start_recovers_during_retries_test() ->
+    with_optional_pool(3, 0, [2, 3], [], [], fun(Pool, Counter) ->
+        {Sup, {ok, _}} = start_event(Counter, 1),
+        {Sup, {error, test_start_rejected}, FailedAt} = timed_start_event(Counter, 2, 1000),
+        {Sup, {error, test_start_rejected}, RetriedAt} = timed_start_event(Counter, 3, 1000),
+        {Sup, {ok, _}, _} = timed_start_event(Counter, 4, 1000),
+        {Sup, {ok, _}, _} = timed_start_event(Counter, 5, 1000),
+        ?assert(RetriedAt - FailedAt >= 99),
+        assert_healthy(Pool, {ready, 3, 0, 0}),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual(5, atomics:get(Counter, 1))
+    end).
+
+optional_initial_start_refills_after_pause_test_() ->
+    {timeout, 30, fun check_optional_start_refills_after_pause/0}.
+
+check_optional_start_refills_after_pause() ->
+    with_optional_pool(2, 0, [1, 2, 3, 4], [], [], fun(Pool, Counter) ->
+        assert_retry_exhaustion(Pool, supervisor_of(Pool), Counter, 1),
+        ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
+        ?assertExit(worker_start_failed, poolboy:checkout(Pool, true, 1000)),
+        ?assertEqual(4, atomics:get(Counter, 1)),
+
+        expire_repair_pause(Pool),
+        Worker = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Worker}} = start_event(Counter, 5),
+        {Sup, {ok, _}} = start_event(Counter, 6),
+        assert_healthy(Pool, {ready, 1, 0, 1})
+    end).
+
+%% Waiters are served in order, one per retry.
+optional_initial_start_waiters_test() ->
+    with_optional_pool(2, 0, [1, 2], [2], [], fun(Pool, Counter) ->
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 1),
+        await_start_gate(Counter, 2, Sup),
+        Older = queue_checkout(Pool),
+        Newer = queue_checkout(Pool),
+        Nonblocking = send_pool_request(Pool, {checkout, make_ref(), false}),
+        release_start_gate(Counter, 2, Sup),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 2),
+        {reply, full} = await_pool_reply(Nonblocking, 1000),
+
+        {Sup, {ok, A}} = start_event(Counter, 3),
+        {reply, A} = await_pool_reply(Older, 1000),
+        {Sup, {ok, B}} = start_event(Counter, 4),
+        {reply, B} = await_pool_reply(Newer, 1000),
+        assert_healthy(Pool, {full, 0, 0, 2})
+    end).
+
+%% A free overflow slot gives the oldest caller its own start. The retry serves
+%% the next one and a return serves the last.
+optional_initial_start_overflow_waiters_test() ->
+    with_optional_pool(1, 1, [1, 2], [2], [], fun(Pool, Counter) ->
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 1),
+        await_start_gate(Counter, 2, Sup),
+        [First, Second, Third] = [queue_checkout(Pool) || _ <- lists:seq(1, 3)],
+        release_start_gate(Counter, 2, Sup),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 2),
+
+        {Sup, {ok, Own}} = start_event(Counter, 3),
+        {reply, Own} = await_pool_reply(First, 1000),
+        {Sup, {ok, Repaired}} = start_event(Counter, 4),
+        {reply, Repaired} = await_pool_reply(Second, 1000),
+        assert_healthy(Pool, {full, 0, 1, 2}),
+        ?assertEqual(timeout, await_pool_reply(Third, 0)),
+
+        ok = poolboy:checkin(Pool, Own),
+        {reply, Own} = await_pool_reply(Third, 1000),
+        give_back(Pool, [Own, Repaired]),
+        assert_healthy(Pool, {ready, 1, 0, 0})
+    end).
+
+%% The overflow worker returned during the repair fills the missing slot, so it
+%% is not one that the period can retire.
+optional_initial_start_with_overflow_ttl_test() ->
+    with_optional_pool(1, 1, [1, 2], [2], ?LONG_TTL, fun(Pool, Counter) ->
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 1),
+        await_start_gate(Counter, 2, Sup),
+        Waiting = queue_checkout(Pool),
+        release_start_gate(Counter, 2, Sup),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 2),
+        {Sup, {ok, Own}} = start_event(Counter, 3),
+        {reply, Own} = await_pool_reply(Waiting, 1000),
+
+        ok = poolboy:checkin(Pool, Own),
+        assert_healthy(Pool, {ready, 1, 0, 0}),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual(none, shrink_state(Pool)),
+        ?assertEqual(3, atomics:get(Counter, 1)),
+
+        give_back(Pool, borrow(Pool, 2)),
+        assert_healthy(Pool, {ready, 2, 1, 0}),
+        expire_shrink(Pool),
+        assert_healthy(Pool, {ready, 1, 0, 0})
+    end).
+
+%% Nothing to start means nothing missing.
+optional_initial_start_without_size_test_() ->
+    [{integer_to_list(Size), fun() -> check_optional_start_without_size(Size) end}
+     || Size <- [0, -1]].
+
+check_optional_start_without_size(Size) ->
+    with_optional_pool(Size, 0, [], [], [], fun(Pool, Counter) ->
+        assert_healthy(Pool, {full, 0, 0, 0}),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual(0, atomics:get(Counter, 1))
+    end).
+
+%% A wrong worker module is a failed start like any other.
+optional_initial_start_wrong_module_test() ->
+    Options = [{worker_module, poolboy_no_such_worker}, {size, 1},
+               {max_overflow, 0}, {initial_start, optional}],
+    {ok, Pool} = poolboy:start(Options, []),
+    try
+        ?assertEqual(#{state => repairing, missing => 1}, poolboy:health(Pool))
+    after
+        ok = pool_call(Pool, stop)
+    end.
+
+%% Unlike with_probe_pool, no start has to succeed before Run.
+with_optional_pool(Size, MaxOverflow, RejectStarts, GateStarts, PoolOptions, Run) ->
+    {Pool, Counter} = start_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts,
+                                       [{initial_start, optional} | PoolOptions]),
+    try
+        Run(Pool, Counter)
+    after
+        ok = pool_call(Pool, stop)
+    end.
+
+%% For a pool where no start succeeded to name its supervisor.
+supervisor_of(Pool) ->
+    element(2, sys:get_state(Pool)).
+
 %% Like with_fixed_repair_pool for any shape with at least one base worker.
 with_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts, Run) ->
     with_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts, [], Run).
@@ -2741,20 +2931,25 @@ assert_paused_until(Pool, AttemptAt) ->
 
 %% Check real timer spacing and the absence of a fifth background start.
 assert_retry_exhaustion(Pool, Sup, Counter) ->
-    {Sup, {error, test_start_rejected}, First} = timed_start_event(Counter, 3, 1000),
-    {Sup, {error, test_start_rejected}, Second} = timed_start_event(Counter, 4, 1000),
-    {Sup, {error, test_start_rejected}, Third} = timed_start_event(Counter, 5, 1000),
-    {Sup, {error, test_start_rejected}, Fourth} = timed_start_event(Counter, 6, 2600),
+    assert_retry_exhaustion(Pool, Sup, Counter, 3).
+
+%% From is the number of the series' first start.
+assert_retry_exhaustion(Pool, Sup, Counter, From) ->
+    {Sup, {error, test_start_rejected}, First} = timed_start_event(Counter, From, 1000),
+    {Sup, {error, test_start_rejected}, Second} = timed_start_event(Counter, From + 1, 1000),
+    {Sup, {error, test_start_rejected}, Third} = timed_start_event(Counter, From + 2, 1000),
+    {Sup, {error, test_start_rejected}, Fourth} = timed_start_event(Counter, From + 3, 2600),
     %% Allow for millisecond timestamp granularity.
     ?assert(Second - First >= 99),
     ?assert(Third - Second >= 499),
     ?assert(Fourth - Third >= 1999),
     assert_paused_until(Pool, Fourth),
+    Next = From + 4,
     receive
-        {Counter, 7, Sup, _, _} -> error(unexpected_background_start)
+        {Counter, Next, Sup, _, _} -> error(unexpected_background_start)
     after 150 -> ok
     end,
-    ?assertEqual(6, atomics:get(Counter, 1)).
+    ?assertEqual(From + 3, atomics:get(Counter, 1)).
 
 %% Keep the existing infinite checkout path for borrower lifecycle tests.
 start_blocking_checkout(Pool) ->

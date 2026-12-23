@@ -13,6 +13,9 @@ jobs:
       check_properties:
         type: boolean
         default: false
+      report_coverage:
+        type: boolean
+        default: false
     docker:
       - image: << parameters.image >>
     environment:
@@ -42,6 +45,19 @@ jobs:
             make test 2>&1 | tee _build/eunit.log
             # Rebar3 and the verbose EUnit reporter use different summaries.
             grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/eunit.log
+      - when:
+          condition: << parameters.report_coverage >>
+          steps:
+            - run:
+                name: Send the EUnit coverage to Coveralls
+                command: |
+                  set -euo pipefail
+                  # CircleCI withholds the token from pull requests of forks.
+                  if [[ -z ${COVERALLS_REPO_TOKEN:-} ]]; then
+                    echo 'COVERALLS_REPO_TOKEN is not set, nothing sent'
+                    exit 0
+                  fi
+                  REBAR_CONFIG=.circleci/coveralls.config rebar3 as test coveralls send
       - when:
           condition: << parameters.check_properties >>
           steps:
@@ -135,4 +151,5 @@ workflows:
           name: otp-29
           otp: "29.2.1"
           image: erlang@sha256:21ba1edeafb3266afd5e0f95c30bcb41823e9767e8cf78053a7d1efb778baa90
+          report_coverage: true
           requires: [otp-22]

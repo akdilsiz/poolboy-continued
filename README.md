@@ -25,9 +25,17 @@ application's `rebar.config`:
 {poolboy, "1.6.0", {pkg, poolboy_continued}}
 ```
 
-The first name is the OTP application; the `pkg` entry selects the Hex
+With Mix, use this entry in `deps` instead:
+
+```elixir
+{:poolboy, "~> 1.6", hex: :poolboy_continued}
+```
+
+The first name is the OTP application; `pkg` or `hex:` selects the Hex
 package. Replace the original dependency rather than adding both. Check
-transitive dependencies so only one provider of `poolboy` is loaded.
+transitive dependencies so only one provider of `poolboy` is loaded. In
+Mix, you may need `override: true` when another dependency also asks for
+`poolboy`.
 
 ## Start a pool
 
@@ -118,7 +126,9 @@ A reference identifies a checkout, not a user or a completed operation.
 
 Keep caller and manager versions matched. Drain and restart on upgrade and
 rollback. Do not retry a failed lease checkout through the PID-only API.
-`checkout/3`, `checkin/2` and `transaction/3` retain their original contract.
+Successful `checkout/3`, `checkin/2` and `transaction/3` calls retain their
+original contract. A failed worker start is described in
+[When a worker cannot start](#when-a-worker-cannot-start).
 A duplicate PID-only return can still release a later PID-only checkout.
 
 ## Pool options
@@ -136,9 +146,40 @@ A returned worker goes to the next waiter first. If nobody is waiting and
 the pool is above its base size, the returning worker is retired, even if
 it was one of the original workers.
 
+When upgrading from 1.5.2, the idle order for `lifo` is unchanged. For
+`fifo`, the first round after start hands workers out in start order
+(1.5.2 used the reverse), and a replacement for a lost idle worker goes to
+the back instead of the front. Do not rely on a specific worker being next.
+
 `poolboy:status(Pool)` returns `{State, Idle, Overflow, CheckedOut}`. For
 example, `{ready, 5, 0, 0}` means five idle workers and no outstanding
 leases. The last field is not the number of waiting callers.
+
+## When a worker cannot start
+
+If an overflow worker fails to start, only the caller that requested it
+exits with `worker_start_failed`, including a blocking caller. The pool and
+other leases stay, and `transaction/3` does not run its callback. Each such
+checkout makes one synchronous start attempt; overflow starts have no
+cooldown.
+
+A fixed pool (`max_overflow` is `0`) tries to replace a lost worker at once.
+If that start fails, it retries after 100, 500 and 2000 ms. When those fail
+too, the pool stays up with fewer workers, and `status/1` can still say
+`ready`. A later checkout that finds no idle worker may start one worker, at
+most once every 5 seconds, so the pool refills one worker at a time, on
+demand.
+
+When no worker is left and the retries are used up, blocking checkouts exit
+with `worker_start_failed` unless a new start attempt is due and succeeds.
+A non-blocking checkout can return `full` even though no worker is alive.
+
+A failed start can still stop the pool in two cases: while the initial
+workers are being started, and when a pool with `max_overflow` above `0`
+must replace a lost worker. Supervise the pool.
+
+A worker that is dying can still be lent until the pool has processed its
+exit.
 
 ## Lease API benchmark
 

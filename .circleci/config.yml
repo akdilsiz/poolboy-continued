@@ -10,6 +10,9 @@ jobs:
       check_package:
         type: boolean
         default: false
+      check_properties:
+        type: boolean
+        default: false
     docker:
       - image: << parameters.image >>
     environment:
@@ -39,6 +42,15 @@ jobs:
             make test 2>&1 | tee _build/eunit.log
             # Rebar3 and the verbose EUnit reporter use different summaries.
             grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/eunit.log
+      - when:
+          condition: << parameters.check_properties >>
+          steps:
+            - run:
+                name: Run the PropEr properties and reject an empty suite
+                command: |
+                  set -euo pipefail
+                  make qc 2>&1 | tee _build/qc.log
+                  grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/qc.log
       - when:
           condition: << parameters.check_package >>
           steps:
@@ -117,6 +129,7 @@ workflows:
           name: otp-28
           otp: "28.5.0.11"
           image: erlang@sha256:a352701da4ba68f5b29e3794e6cfbaa5ba09946a8a5404c41738a64727f9a7de
+          check_properties: true
           requires: [otp-22]
       - verify:
           name: otp-29

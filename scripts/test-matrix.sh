@@ -26,7 +26,7 @@ mkdir -p -- "$(dirname -- "$LOG")"
 
 # Send only the source inputs. Never reuse a host build or include a crash dump.
 inputs=(Makefile rebar.config rebar.lock src/poolboy{,_sup,_worker}.erl
-        src/poolboy.app.src test/poolboy{_tests,_test_worker,_eqc,_consumer_tests}.erl)
+        src/poolboy.app.src test/poolboy{_tests,_test_worker,_proper,_consumer_tests}.erl)
 if [[ $mode == --transition || $mode == --version-compare ]]; then
     : "${PREVIOUS_POOLBOY:?Set PREVIOUS_POOLBOY to the absolute path of the old dependency}"
     [[ $PREVIOUS_POOLBOY == /* && $PREVIOUS_POOLBOY != *:* ]] || exit 2

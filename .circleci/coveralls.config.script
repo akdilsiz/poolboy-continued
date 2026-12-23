@@ -1,0 +1,14 @@
+%% Only the coverage step in CircleCI reads this file, through REBAR_CONFIG.
+%% A rebar.config.script would become part of the Hex package and run in every
+%% project that uses the pool.
+{ok, Project} = file:consult("rebar.config"),
+[{plugins, [{coveralls, "2.2.0"}]},
+ {cover_export_enabled, true},
+ {coveralls_coverdata, "_build/test/cover/eunit.coverdata"},
+ {coveralls_service_name, "circle-ci"},
+ {coveralls_service_job_id, os:getenv("CIRCLE_BUILD_NUM")},
+ {coveralls_service_number, os:getenv("CIRCLE_BUILD_NUM")},
+ {coveralls_commit_sha, os:getenv("CIRCLE_SHA1")},
+ {coveralls_repo_token, os:getenv("COVERALLS_REPO_TOKEN")}
+ | [{coveralls_service_pull_request, lists:last(string:lexemes(Url, "/"))}
+    || Url <- [os:getenv("CIRCLE_PULL_REQUEST", "")], Url =/= ""]] ++ Project.

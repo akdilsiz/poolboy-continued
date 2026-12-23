@@ -1436,7 +1436,6 @@ elastic_rejects_empty_pool_waiters_test() ->
 
         Worker = poolboy:checkout(Pool, false, 1000),
         {Sup, {ok, Worker}} = start_event(Counter, 7),
-        ?assertEqual({full, 0, 1, 1}, poolboy:status(Pool)),
         ok = poolboy:checkin(Pool, Worker),
         ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
         ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
@@ -1487,13 +1486,21 @@ elastic_abandoned_overflow_claim_test() ->
         ?assertExit(worker_start_failed, poolboy:checkout(Pool, false, 1000)),
         ?assertEqual(9, atomics:get(Counter, 1)),
 
-        Extra = poolboy:checkout(Pool, false, 1000),
-        {Sup, {ok, Extra}} = start_event(Counter, 10),
-        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
-        ?assertEqual(#{state => paused, missing => 1}, poolboy:health(Pool)),
-        ?assertEqual(10, atomics:get(Counter, 1)),
-        ?assert(lists:member({A, Lease}, pool_call(Pool, get_all_monitors))),
-        ok = gen_server:call(A, ping, 1000)
+        flush_repair_timers(Pool),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            Extra = poolboy:checkout(Pool, false, 1000),
+            {Sup, {ok, Extra}} = start_event(Counter, 10),
+            %% The follow-up gives the claim back, so no start follows it.
+            await_repair_timer(Pool),
+            ?assertEqual({overflow, 0, 0, 2}, poolboy:status(Pool)),
+            ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+            ?assertEqual(10, atomics:get(Counter, 1)),
+            ?assert(lists:member({A, Lease}, pool_call(Pool, get_all_monitors))),
+            ok = gen_server:call(A, ping, 1000)
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
     end).
 
 %% Lose both workers of a 1+1 pool while a transaction and a raw request wait.
@@ -1788,8 +1795,9 @@ fixed_repair_health_test() ->
     end).
 
 %% One warning per exhausted series, without the start reason or the worker
-%% arguments. Healthy replacements and a renewed pause write nothing.
-%% Two real retry series outlast EUnit's default limit of 5 seconds.
+%% arguments. Healthy replacements, a renewed pause and a refused follow-up
+%% write nothing. Three real retry series outlast EUnit's default limit of 5
+%% seconds.
 paused_pool_warns_once_test_() ->
     {timeout, 30, fun check_paused_pool_warning/0}.
 
@@ -1823,6 +1831,15 @@ check_paused_pool_warning() ->
             ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
             {Sup, {error, test_start_rejected}} = start_event(Counter, 7),
             ?assertEqual([], warnings_from(Pool))
+        end),
+        with_empty_paused_pool([4, 5, 6, 7, 9], fun(Pool, Sup, Counter) ->
+            [_] = warnings_from(Pool),
+            expire_repair_pause(Pool),
+            Worker = poolboy:checkout(Pool, false, 1000),
+            {Sup, {ok, Worker}} = start_event(Counter, 8),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 9),
+            ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+            ?assertEqual([], warnings_from(Pool))
         end)
     after
         ok = logger:remove_handler(?MODULE)
@@ -1835,6 +1852,15 @@ log(#{level := warning, meta := #{pid := Pid}} = Event, #{config := Observer}) -
     ok;
 log(_Event, _Config) ->
     ok.
+
+%% Forward the warnings of one scenario's pools to the test process.
+with_warning_log(Run) ->
+    ok = logger:add_handler(?MODULE, ?MODULE, #{level => warning, config => self()}),
+    try
+        Run()
+    after
+        ok = logger:remove_handler(?MODULE)
+    end.
 
 %% The formatted text of every warning the pool has logged so far.
 warnings_from(Pool) ->
@@ -2141,10 +2167,13 @@ probe_follow_up_refusal_pauses_test() ->
         ?assertEqual(9, atomics:get(Counter, 1))
     end).
 
-%% A 3+0 pool that lost every worker and exhausted its retry series. The
-%% caller's script must refuse starts 4 to 7.
+%% A pool with three base workers that lost all of them and exhausted its retry
+%% series. The caller's script must refuse starts 4 to 7.
 with_empty_paused_pool(RejectStarts, Run) ->
-    with_probe_pool(3, 0, RejectStarts, [], fun(Pool, Sup, Counter) ->
+    with_empty_paused_pool(0, RejectStarts, Run).
+
+with_empty_paused_pool(MaxOverflow, RejectStarts, Run) ->
+    with_probe_pool(3, MaxOverflow, RejectStarts, [], fun(Pool, Sup, Counter) ->
         [First | Rest] = pool_call(Pool, get_avail_workers),
         kill_repair_worker(First),
         {Sup, {error, test_start_rejected}} = start_event(Counter, 4),
@@ -2156,6 +2185,148 @@ with_empty_paused_pool(RejectStarts, Run) ->
         ?assertEqual(#{state => paused, missing => 3}, poolboy:health(Pool)),
         Run(Pool, Sup, Counter)
     end).
+
+%% A start on demand in a paused pool is followed by the other missing slots.
+elastic_on_demand_start_refills_test() ->
+    with_empty_paused_pool(1, [4, 5, 6, 7], fun(Pool, Sup, Counter) ->
+        Worker = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Worker}, StartedAt} = timed_start_event(Counter, 8, 1000),
+        {Sup, {ok, _}, SecondAt} = timed_start_event(Counter, 9, 1000),
+        {Sup, {ok, _}, ThirdAt} = timed_start_event(Counter, 10, 1000),
+        ?assert(SecondAt - StartedAt >= 99),
+        ?assert(ThirdAt - SecondAt >= 99),
+        ?assertEqual({ready, 2, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertMatch([{Worker, _}], pool_call(Pool, get_all_monitors)),
+        ?assertEqual(10, atomics:get(Counter, 1))
+    end).
+
+%% A refused follow-up pauses again, without retries and without a warning.
+elastic_on_demand_follow_up_refusal_test() ->
+    with_warning_log(fun() ->
+        with_empty_paused_pool(1, [4, 5, 6, 7, 9], fun(Pool, Sup, Counter) ->
+            [_] = warnings_from(Pool),
+            Worker = poolboy:checkout(Pool, false, 1000),
+            {Sup, {ok, Worker}} = start_event(Counter, 8),
+            [{Worker, Lease}] = pool_call(Pool, get_all_monitors),
+            {Sup, {error, test_start_rejected}, RefusedAt} =
+                timed_start_event(Counter, 9, 1000),
+            assert_paused_until(Pool, RefusedAt),
+            receive
+                {Counter, 10, Sup, _, _} -> error(unexpected_background_start)
+            after 250 -> ok
+            end,
+            ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+            ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+            ?assertEqual([], warnings_from(Pool)),
+            ?assertEqual([{Worker, Lease}], pool_call(Pool, get_all_monitors)),
+            ok = gen_server:call(Worker, ping, 1000),
+            ?assertEqual(9, atomics:get(Counter, 1))
+        end)
+    end).
+
+%% Both workers of a 1+1 pool are lost. The follow-up of the one start on demand
+%% only gives the unused claim back.
+elastic_on_demand_start_ends_repair_test() ->
+    with_probe_pool(1, 1, [3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+        exhaust_elastic_pool(Pool, Sup, Counter),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            Worker = poolboy:checkout(Pool, false, 1000),
+            {Sup, {ok, Worker}} = start_event(Counter, 7),
+            await_repair_timer(Pool),
+            ?assertEqual(none, repair_state(Pool)),
+            ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+            ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+            ?assertMatch([{Worker, _}], pool_call(Pool, get_all_monitors)),
+            ?assertEqual(7, atomics:get(Counter, 1))
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
+    end).
+
+%% A refused start on demand leaves the pause as it is: no timer, no warning.
+elastic_on_demand_refusal_keeps_pause_test() ->
+    with_warning_log(fun() ->
+        with_probe_pool(1, 1, [3, 4, 5, 6, 7], [3], fun(Pool, Sup, Counter) ->
+            exhaust_elastic_pool(Pool, Sup, Counter),
+            [_] = warnings_from(Pool),
+            Paused = repair_state(Pool),
+            ?assertMatch({paused, _}, Paused),
+
+            ?assertExit(worker_start_failed, poolboy:checkout(Pool, false, 1000)),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 7),
+            receive
+                {Counter, 8, Sup, _, _} -> error(unexpected_background_start)
+            after 250 -> ok
+            end,
+            ?assertEqual(Paused, repair_state(Pool)),
+            ?assertEqual([], warnings_from(Pool)),
+            ?assertEqual(7, atomics:get(Counter, 1))
+        end)
+    end).
+
+%% Waiters outlive the pause while a lease is out. The probe serves the oldest,
+%% and the follow-ups continue in waiter order.
+elastic_probe_refills_waiters_test() ->
+    with_probe_pool(3, 1, [5, 6, 7, 8], [], fun(Pool, Sup, Counter) ->
+        [First, Second, Third, Extra] =
+            [poolboy:checkout(Pool) || _ <- lists:seq(1, 4)],
+        {Sup, {ok, Extra}} = start_event(Counter, 4),
+        [Oldest, Middle, Newest] = [queue_checkout(Pool) || _ <- lists:seq(1, 3)],
+        ?assertEqual({full, 0, 1, 4}, poolboy:status(Pool)),
+
+        kill_repair_worker(First),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 5),
+        kill_seen_by_pool(Pool, Second),
+        kill_seen_by_pool(Pool, Third),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 6),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 7),
+        {Sup, {error, test_start_rejected}, _} =
+            timed_start_event(Counter, 8, 2600),
+        ?assertEqual({full, 0, 1, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => paused, missing => 3}, poolboy:health(Pool)),
+
+        expire_repair_pause(Pool),
+        ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
+        {Sup, {ok, A}, ProbedAt} = timed_start_event(Counter, 9, 1000),
+        {reply, A} = await_pool_reply(Oldest, 1000),
+        {Sup, {ok, B}, SecondAt} = timed_start_event(Counter, 10, 1000),
+        {reply, B} = await_pool_reply(Middle, 1000),
+        {Sup, {ok, C}, ThirdAt} = timed_start_event(Counter, 11, 1000),
+        {reply, C} = await_pool_reply(Newest, 1000),
+        ?assert(SecondAt - ProbedAt >= 99),
+        ?assert(ThirdAt - SecondAt >= 99),
+        ?assertEqual({full, 0, 1, 4}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual(11, atomics:get(Counter, 1))
+    end).
+
+%% A pending follow-up must not hide free overflow capacity from the checkouts
+%% that come right after a start on demand.
+elastic_back_to_back_checkouts_test() ->
+    with_probe_pool(1, 1, [3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+        exhaust_elastic_pool(Pool, Sup, Counter),
+        assert_fills_to_capacity(Pool, 2)
+    end).
+
+elastic_back_to_back_checkouts_larger_pool_test() ->
+    with_empty_paused_pool(1, [4, 5, 6, 7], fun(Pool, _Sup, _Counter) ->
+        assert_fills_to_capacity(Pool, 4)
+    end).
+
+%% Only non-blocking checkouts with nothing in between, so that the result is the
+%% same whether or not a follow-up fires among them.
+assert_fills_to_capacity(Pool, Capacity) ->
+    Workers = [poolboy:checkout(Pool, false, 1000)
+               || _ <- lists:seq(1, Capacity)],
+    ?assertEqual(Capacity, length(lists:usort(Workers))),
+    ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
+    ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+    Children = [Pid || {_, Pid, _, _} <- pool_call(Pool, get_all_workers)],
+    ?assertEqual(lists:sort(Workers), lists:sort(Children)).
 
 %% Like with_fixed_repair_pool for any shape with at least one base worker.
 with_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts, Run) ->
@@ -2195,6 +2366,14 @@ await_repair_timer(Pool) ->
     receive
         {trace, Pool, 'receive', {timeout, _, repair}} -> ok
     after 1000 -> error(missing_repair_timer)
+    end.
+
+%% An earlier trace may have left timers of an ended series in the mailbox.
+flush_repair_timers(Pool) ->
+    receive
+        {trace, Pool, 'receive', {timeout, _, repair}} ->
+            flush_repair_timers(Pool)
+    after 0 -> ok
     end.
 
 %% Send several requests in order without creating another test process.

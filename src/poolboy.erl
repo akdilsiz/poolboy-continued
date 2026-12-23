@@ -16,6 +16,10 @@
 -define(REPAIR_DELAYS, [?FIRST_RETRY, 500, 2000]).
 -define(PROBE_COOLDOWN, 5000).
 
+%% A follow-up after a probe or a start on demand has no retries, unlike the
+%% last retry of a series, whose remaining delays are empty.
+-type repair_budget() :: [pos_integer()] | follow_up.
+
 -ifdef(pre17).
 -type pid_queue() :: queue().
 -else.
@@ -49,7 +53,7 @@
     overflow = 0 :: non_neg_integer(),
     max_overflow = 10 :: non_neg_integer(),
     strategy = lifo :: lifo | fifo,
-    repair = none :: none | {retry, reference(), [pos_integer()]} | {paused, integer()}
+    repair = none :: none | {retry, reference(), repair_budget()} | {paused, integer()}
 }).
 
 -spec checkout(Pool :: pool()) -> pid().
@@ -245,11 +249,13 @@ handle_call({checkout_lease, {lease, Ref} = Key, Block}, From, State)
     handle_call({checkout, Key, Block}, From, State);
 handle_call({checkout, CRef, Block}, {FromPid, _} = From, State0) ->
     %% A probe must serve older waiters before this request can take a PID.
-    %% A waiter that left a paused pool can leave its overflow claim behind.
-    %% Give it back first, so that capacity is judged as it really is.
+    %% A waiter that left a paused pool can leave its overflow claim behind, and
+    %% so does a start on demand while its follow-up is pending. Give it back
+    %% first, so that capacity is judged as it really is.
     State = case State0#state.repair of
         {paused, Until} ->
             probe_if_due(Until, release_unclaimed_overflow(State0, 0));
+        {retry, _, follow_up} -> release_unclaimed_overflow(State0, 0);
         _ -> State0
     end,
     #state{supervisor = Sup,
@@ -268,7 +274,8 @@ handle_call({checkout, CRef, Block}, {FromPid, _} = From, State0) ->
                 {ok, Pid} ->
                     MRef = erlang:monitor(process, FromPid),
                     true = ets:insert(Monitors, {Pid, CRef, MRef}),
-                    {reply, Pid, State#state{overflow = Overflow + 1}};
+                    Next = State#state{overflow = Overflow + 1},
+                    {reply, Pid, refill_after_pause(Next)};
                 {error, _Reason} ->
                     {reply, worker_start_failed, State}
             end;
@@ -327,8 +334,8 @@ handle_call(_Msg, _From, State) ->
     Reply = {error, invalid_message},
     {reply, Reply, State}.
 
-handle_info({timeout, Ref, repair}, #state{repair = {retry, Ref, Delays}} = State) ->
-    {noreply, repair_worker(State, Delays)};
+handle_info({timeout, Ref, repair}, #state{repair = {retry, Ref, Budget}} = State) ->
+    {noreply, repair_worker(State, Budget)};
 handle_info({'DOWN', MRef, _, _, _}, State) when is_reference(MRef) ->
     case ets:match(State#state.monitors, {'$1', '_', MRef}) of
         [[Pid]] ->
@@ -504,7 +511,7 @@ cancel_repair_timer(_State) ->
     ok.
 
 %% A timer represents a missing slot, never an idle worker or a lease.
--spec repair_worker(#state{}, [pos_integer()]) -> #state{}.
+-spec repair_worker(#state{}, repair_budget()) -> #state{}.
 repair_worker(State0, Budget) ->
     State = release_unclaimed_overflow(State0, 0),
     Missing = missing_workers(State),
@@ -538,7 +545,7 @@ missing_workers(State) ->
     max(State#state.size, 0) + State#state.overflow - worker_count(State).
 
 %% A new reference makes late notifications from previous attempts harmless.
--spec schedule_repair(#state{}, pos_integer(), [pos_integer()]) -> #state{}.
+-spec schedule_repair(#state{}, pos_integer(), repair_budget()) -> #state{}.
 schedule_repair(State, Delay, Rest) ->
     Ref = erlang:start_timer(Delay, self(), repair),
     State#state{repair = {retry, Ref, Rest}}.
@@ -548,11 +555,11 @@ schedule_repair(State, Delay, Rest) ->
 pause_repair(State) ->
     Until = erlang:monotonic_time(millisecond) + ?PROBE_COOLDOWN,
     Paused = fail_stranded_waiters(State#state{repair = {paused, Until}}),
-    %% Warn once per ended retry series, the follow-ups of a probe included. A
-    %% refused probe only renews the pause, and releasing unclaimed overflow can
-    %% leave nothing to pause for.
+    %% Warn once per exhausted retry series. A refused probe or follow-up only
+    %% renews the pause, as starts on demand have no cooldown and could fill the
+    %% log. Releasing unclaimed overflow can leave nothing to pause for.
     case {State#state.repair, Paused#state.repair} of
-        {{retry, _, _}, {paused, _}} -> warn_paused(Paused);
+        {{retry, _, []}, {paused, _}} -> warn_paused(Paused);
         _ -> ok
     end,
     Paused.
@@ -596,9 +603,17 @@ probe_if_due(Until, State) ->
     case queue:is_empty(State#state.workers) andalso
          State#state.overflow >= State#state.max_overflow andalso
          erlang:monotonic_time(millisecond) >= Until of
-        true -> repair_worker(State, []);
+        true -> repair_worker(State, follow_up);
         false -> State
     end.
+
+%% A successful start on demand shows that workers start again, like a
+%% successful probe, so the other missing slots follow.
+-spec refill_after_pause(#state{}) -> #state{}.
+refill_after_pause(#state{repair = {paused, _}} = State) ->
+    schedule_repair(State, ?FIRST_RETRY, follow_up);
+refill_after_pause(State) ->
+    State.
 
 state_name(State = #state{overflow = Overflow}) when Overflow < 1 ->
     #state{max_overflow = MaxOverflow, workers = Workers} = State,

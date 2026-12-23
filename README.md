@@ -222,6 +222,8 @@ lower in all four rounds. Across the 24 equally weighted comparisons the
 median throughput change was **-3.59%**, and the median cycle p99
 change was **+5.74%**. These are descriptive results from one
 synthetic run, not an estimate of application performance.
+The run predates the final worker recovery changes in 1.6.0 and was not
+repeated.
 
 The [matrix runner](https://github.com/akdilsiz/poolboy-continued/blob/master/scripts/test-matrix.sh) uses `--lease-bench` for this
 workload, separately from EUnit. Each runtime runs four paired rounds per
@@ -272,6 +274,7 @@ measure the effect of the implementation change on existing clients.
 | [src/poolboy_worker.erl](src/poolboy_worker.erl) | Startup contract for application-provided workers. |
 | [src/poolboy.app.src](src/poolboy.app.src) | OTP application metadata. |
 | [test/](https://github.com/akdilsiz/poolboy-continued/tree/master/test) | EUnit cases, a test worker and conditional EQC properties. |
+| [CHANGELOG.md](CHANGELOG.md) | Changes in each release and notes for upgrading. |
 | [Makefile](https://github.com/akdilsiz/poolboy-continued/blob/master/Makefile) | Rebar3 entry points for compilation, EUnit, EQC and Dialyzer. |
 
 ## Thanks

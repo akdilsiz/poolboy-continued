@@ -6,6 +6,27 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
+%% The probe reports each outcome and can gate selected starts before returning.
+%% A gate lets the test queue pool requests before any repair timer is scheduled.
+-spec start_link(list()) -> {ok, pid()} | {error, term()} | ignore.
+start_link([{start_probe, {Observer, Counter, RejectStarts, GateStarts}}]) ->
+    Attempt = atomics:add_get(Counter, 1, 1),
+    case lists:member(Attempt, GateStarts) of
+        true ->
+            Observer ! {Counter, Attempt, self(), start_gate},
+            receive
+                {Counter, Attempt, continue} -> ok
+            after 1000 -> error({start_gate_timeout, Attempt})
+            end;
+        false -> ok
+    end,
+    Result = case lists:member(Attempt, RejectStarts) of
+        true -> {error, test_start_rejected};
+        false -> start_link([])
+    end,
+    Time = erlang:monotonic_time(millisecond),
+    Observer ! {Counter, Attempt, self(), Result, Time},
+    Result;
 start_link(_Args) ->
     gen_server:start_link(?MODULE, [], []).
 

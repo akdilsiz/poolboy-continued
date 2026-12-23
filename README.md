@@ -25,9 +25,17 @@ application's `rebar.config`:
 {poolboy, "1.6.0", {pkg, poolboy_continued}}
 ```
 
-The first name is the OTP application; the `pkg` entry selects the Hex
+With Mix, use this entry in `deps` instead:
+
+```elixir
+{:poolboy, "~> 1.6", hex: :poolboy_continued}
+```
+
+The first name is the OTP application; `pkg` or `hex:` selects the Hex
 package. Replace the original dependency rather than adding both. Check
-transitive dependencies so only one provider of `poolboy` is loaded.
+transitive dependencies so only one provider of `poolboy` is loaded. In
+Mix, you may need `override: true` when another dependency also asks for
+`poolboy`.
 
 ## Start a pool
 
@@ -91,6 +99,38 @@ Checkin is asynchronous. A caller timeout does not cancel a request already
 sent to a worker. The worker must keep late replies separate from new work;
 do not automatically replay a write whose outcome is unknown.
 
+### Return a specific lease
+
+Use `checkout_lease/3` when a late return could refer to a worker that has
+already been reassigned. Keep the reference paired with its worker:
+
+```erlang
+case poolboy:checkout_lease(db_pool, false, 500) of
+    full ->
+        {error, busy};
+    {Worker, LeaseRef} ->
+        try
+            gen_server:call(Worker, {squery, <<"SELECT 1">>}, 2000)
+        after
+            poolboy:checkin(db_pool, Worker, LeaseRef)
+        end
+end.
+```
+
+Each successful checkout gets a fresh reference, even for the same caller
+and worker. A delegate can return the pair, but the pool still monitors the
+original borrower. `checkin/3` is asynchronous: `ok` does not confirm that
+the pool accepted the return. A stale reference, a different worker's
+reference or a PID-only return cannot release a reference-based lease.
+A reference identifies a checkout, not a user or a completed operation.
+
+Keep caller and manager versions matched. Drain and restart on upgrade and
+rollback. Do not retry a failed lease checkout through the PID-only API.
+Successful `checkout/3`, `checkin/2` and `transaction/3` calls retain their
+original contract. A failed worker start is described in
+[When a worker cannot start](#when-a-worker-cannot-start).
+A duplicate PID-only return can still release a later PID-only checkout.
+
 ## Pool options
 
 | Option | Default | Meaning |
@@ -106,9 +146,94 @@ A returned worker goes to the next waiter first. If nobody is waiting and
 the pool is above its base size, the returning worker is retired, even if
 it was one of the original workers.
 
+When upgrading from 1.5.2, the idle order for `lifo` is unchanged. For
+`fifo`, the first round after start hands workers out in start order
+(1.5.2 used the reverse), and a replacement for a lost idle worker goes to
+the back instead of the front. Do not rely on a specific worker being next.
+
 `poolboy:status(Pool)` returns `{State, Idle, Overflow, CheckedOut}`. For
 example, `{ready, 5, 0, 0}` means five idle workers and no outstanding
 leases. The last field is not the number of waiting callers.
+
+## When a worker cannot start
+
+If an overflow worker fails to start, only the caller that requested it
+exits with `worker_start_failed`, including a blocking caller. The pool and
+other leases stay, and `transaction/3` does not run its callback. Each such
+checkout makes one synchronous start attempt; overflow starts have no
+cooldown.
+
+A fixed pool (`max_overflow` is `0`) tries to replace a lost worker at once.
+If that start fails, it retries after 100, 500 and 2000 ms. When those fail
+too, the pool stays up with fewer workers, and `status/1` can still say
+`ready`. A later checkout that finds no idle worker may start one worker, at
+most once every 5 seconds, so the pool refills one worker at a time, on
+demand.
+
+When no worker is left and the retries are used up, blocking checkouts exit
+with `worker_start_failed` unless a new start attempt is due and succeeds.
+A non-blocking checkout can return `full` even though no worker is alive.
+
+A failed start can still stop the pool in two cases: while the initial
+workers are being started, and when a pool with `max_overflow` above `0`
+must replace a lost worker. Supervise the pool.
+
+A worker that is dying can still be lent until the pool has processed its
+exit.
+
+## Lease API benchmark
+
+The [opt-in benchmark](test/poolboy_lease_bench.erl) compares PID-only
+returns with reference-based returns **in the same build**. Its purpose is
+to measure the cost of identifying a lease, not to assume a speedup.
+
+**23 December 2026 · measured on four OTP versions, 16 online schedulers.**
+Reference-based checkout did not deliver a general speedup. Its median
+paired throughput was lower in 21 of 24 comparisons; in 9 of those it was
+lower in all four rounds. Across the 24 equally weighted comparisons the
+median throughput change was **-3.59%**, and the median cycle p99
+change was **+5.74%**. These are descriptive results from one
+synthetic run, not an estimate of application performance.
+
+The [matrix runner](scripts/test-matrix.sh) uses `--lease-bench` for this
+workload, separately from EUnit. Each runtime runs four paired rounds per
+scenario and strategy. API order alternates between rounds. Each sample
+uses a fresh pool, 4,096 warmup cycles and 65,536 measured cycles.
+
+| Scenario | Base + overflow | Callers | Idle order |
+| --- | --- | --- | --- |
+| Serial | 8 + 0 | 1 | FIFO and LIFO |
+| Contended fixed | 8 + 0 | 64 | FIFO and LIFO |
+| Contended elastic | 4 + 4 | 64 | FIFO and LIFO |
+
+One cycle checks out a worker, sends it a synthetic synchronous `ping` and
+submits a checkin. Throughput includes a final return barrier per caller.
+Every sixteenth cycle contributes to checkout, checkin submission and cycle
+p99. Submission latency is not manager acknowledgement latency. A timeout,
+failed operation or outstanding lease invalidates the run. These synthetic
+workloads do not predict database performance, recovery latency or the
+change from an earlier release.
+
+### Measured throughput change
+
+Each entry is the median of four paired changes, calculated as
+`100 × (lease / legacy − 1)`. Positive values mean more cycles per second.
+The run covered 12,582,912 measured cycles. OTP 22 ran in Docker with
+Rebar3 3.20.0; the other targets ran natively with Rebar3 3.28.1.
+
+| OTP | Serial FIFO | Serial LIFO | Fixed FIFO | Fixed LIFO | Elastic FIFO | Elastic LIFO |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 22.3.4.26 | -6.56% | -3.17% | +1.76% | -3.10% | -4.59% | -3.31% |
+| 27.2.2 | +0.33% | -9.93% | -4.79% | -4.06% | -3.58% | -6.47% |
+| 28.5 | -1.81% | -3.59% | -6.14% | -3.17% | -4.07% | -5.01% |
+| 29.1.3 | +3.12% | -5.10% | -4.55% | -2.70% | -2.89% | -3.11% |
+
+The three positive entries all included slower rounds. Latency varied too:
+on OTP 28.5 with elastic FIFO, cycle p99 changes ranged from -53.75% to +320.64%
+across four pairs. Do not infer a reliable tail-latency improvement from
+one median. The benefit of the new API is distinguishing successive leases,
+not faster execution. Both paths use the same candidate; this does not
+measure the effect of the implementation change on existing clients.
 
 ## Project structure
 

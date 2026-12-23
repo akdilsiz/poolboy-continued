@@ -2,6 +2,7 @@
 
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/39aa6ca4635b4ce9ba84b02c74832b29)](https://app.codacy.com/gh/akdilsiz/poolboy-continued/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![CircleCI](https://dl.circleci.com/status-badge/img/gh/akdilsiz/poolboy-continued/tree/master.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/akdilsiz/poolboy-continued/tree/master)
+[![Coverage Status](https://coveralls.io/repos/github/akdilsiz/poolboy-continued/badge.svg)](https://coveralls.io/github/akdilsiz/poolboy-continued)
 [![Hex.pm](https://img.shields.io/hexpm/v/poolboy_continued.svg)](https://hex.pm/packages/poolboy_continued)
 [![Hex.pm](https://img.shields.io/hexpm/dt/poolboy_continued.svg)](https://hex.pm/packages/poolboy_continued)
 

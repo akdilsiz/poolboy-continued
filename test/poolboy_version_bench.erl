@@ -33,7 +33,7 @@ cases() ->
 %% Measure one case. Any timeout, unexpected reply or residual lease crashes
 %% the VM before the result line, so a failed window is never reported.
 run(Build, Round, Index) ->
-    HasLease = Build =:= "1.6.0",
+    HasLease = Build =:= "1.6.1",
     HasLease = erlang:function_exported(poolboy, checkout_lease, 3),
     {Case, Strategy, Size, Overflow, Callers} = lists:nth(Index, cases()),
     {ok, Pool} = poolboy:start([{worker_module, poolboy_test_worker}, {size, Size},

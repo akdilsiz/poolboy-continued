@@ -72,7 +72,7 @@ jobs:
                     Get = fun(Key) -> maps:get(atom_to_binary(Key, utf8), Meta) end,
                     true = Get(name) =:= list_to_binary("poolboy_continued"),
                     true = Get(app) =:= list_to_binary("poolboy"),
-                    true = Get(version) =:= list_to_binary("1.6.0"),
+                    true = Get(version) =:= list_to_binary("1.6.1"),
                     true = Get(licenses) =:= [list_to_binary("Unlicense")],
                     halt().'
                   for file in README.md LICENSE UNLICENSE src/*.erl; do

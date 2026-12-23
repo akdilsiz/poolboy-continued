@@ -393,7 +393,7 @@ transition(Dir, Version) ->
     end, ["poolboy.app", "poolboy.beam", "poolboy_sup.beam", "poolboy_worker.beam"]),
     ok = application:load(poolboy),
     {ok, Version} = application:get_key(poolboy, vsn),
-    HasLease = Version =:= "1.6.0",
+    HasLease = Version =:= "1.6.1",
     HasLease = erlang:function_exported(poolboy, checkout_lease, 3),
     HasLease = erlang:function_exported(poolboy, checkin, 3),
 

@@ -148,7 +148,7 @@ it was one of the original workers.
 
 When upgrading from 1.5.2, the idle order for `lifo` is unchanged. For
 `fifo`, the first round after start hands workers out in start order
-(1.5.2 used the reverse), and a replacement for a lost idle worker goes to
+(1.5.2 used the reverse), and a replacement for a lost worker goes to
 the back instead of the front. Do not rely on a specific worker being next.
 
 `poolboy:status(Pool)` returns `{State, Idle, Overflow, CheckedOut}`. For
@@ -164,6 +164,8 @@ leases. The last field is not the number of waiting callers.
 
 `state` is `ok`, `repairing` (the pool is retrying) or `paused` (the retries
 failed). `missing` is the number of workers the pool still has to replace.
+`paused` lasts until a checkout needs a new worker and gets one. Both calls
+wait while a worker is starting, so a slow start can make them time out.
 
 ## When a worker cannot start
 
@@ -185,8 +187,12 @@ and stays up with fewer workers. `status/1` can still say `ready`; use
 - With a free overflow slot, a checkout that finds no idle worker starts one
   for its caller, as described above.
 - Without one, such a checkout may start a missing worker, at most once every
-  5 seconds. If that succeeds, the pool starts the other missing workers
-  100 ms apart and pauses again at the first failure.
+  5 seconds.
+
+When such a start succeeds, the pool starts the other missing workers 100 ms
+apart and pauses again at the first failure, without another warning. During
+a repair, the overflow count in `status/1` can include a worker that is still
+missing.
 
 When no worker is left and the retries are used up, blocking checkouts exit
 with `worker_start_failed` unless a new start attempt is due and succeeds.

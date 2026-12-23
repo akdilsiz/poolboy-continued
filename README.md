@@ -140,6 +140,60 @@ it was one of the original workers.
 example, `{ready, 5, 0, 0}` means five idle workers and no outstanding
 leases. The last field is not the number of waiting callers.
 
+## Lease API benchmark
+
+The [opt-in benchmark](test/poolboy_lease_bench.erl) compares PID-only
+returns with reference-based returns **in the same build**. Its purpose is
+to measure the cost of identifying a lease, not to assume a speedup.
+
+**23 December 2026 · measured on four OTP versions, 16 online schedulers.**
+Reference-based checkout did not deliver a general speedup. Its median
+paired throughput was lower in 21 of 24 comparisons; in 9 of those it was
+lower in all four rounds. Across the 24 equally weighted comparisons the
+median throughput change was **-3.59%**, and the median cycle p99
+change was **+5.74%**. These are descriptive results from one
+synthetic run, not an estimate of application performance.
+
+The [matrix runner](scripts/test-matrix.sh) uses `--lease-bench` for this
+workload, separately from EUnit. Each runtime runs four paired rounds per
+scenario and strategy. API order alternates between rounds. Each sample
+uses a fresh pool, 4,096 warmup cycles and 65,536 measured cycles.
+
+| Scenario | Base + overflow | Callers | Idle order |
+| --- | --- | --- | --- |
+| Serial | 8 + 0 | 1 | FIFO and LIFO |
+| Contended fixed | 8 + 0 | 64 | FIFO and LIFO |
+| Contended elastic | 4 + 4 | 64 | FIFO and LIFO |
+
+One cycle checks out a worker, sends it a synthetic synchronous `ping` and
+submits a checkin. Throughput includes a final return barrier per caller.
+Every sixteenth cycle contributes to checkout, checkin submission and cycle
+p99. Submission latency is not manager acknowledgement latency. A timeout,
+failed operation or outstanding lease invalidates the run. These synthetic
+workloads do not predict database performance, recovery latency or the
+change from an earlier release.
+
+### Measured throughput change
+
+Each entry is the median of four paired changes, calculated as
+`100 × (lease / legacy − 1)`. Positive values mean more cycles per second.
+The run covered 12,582,912 measured cycles. OTP 22 ran in Docker with
+Rebar3 3.20.0; the other targets ran natively with Rebar3 3.28.1.
+
+| OTP | Serial FIFO | Serial LIFO | Fixed FIFO | Fixed LIFO | Elastic FIFO | Elastic LIFO |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 22.3.4.26 | -6.56% | -3.17% | +1.76% | -3.10% | -4.59% | -3.31% |
+| 27.2.2 | +0.33% | -9.93% | -4.79% | -4.06% | -3.58% | -6.47% |
+| 28.5 | -1.81% | -3.59% | -6.14% | -3.17% | -4.07% | -5.01% |
+| 29.1.3 | +3.12% | -5.10% | -4.55% | -2.70% | -2.89% | -3.11% |
+
+The three positive entries all included slower rounds. Latency varied too:
+on OTP 28.5 with elastic FIFO, cycle p99 changes ranged from -53.75% to +320.64%
+across four pairs. Do not infer a reliable tail-latency improvement from
+one median. The benefit of the new API is distinguishing successive leases,
+not faster execution. Both paths use the same candidate; this does not
+measure the effect of the implementation change on existing clients.
+
 ## Project structure
 
 | Path | Responsibility |

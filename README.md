@@ -1,5 +1,10 @@
 # Poolboy Continued
 
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/39aa6ca4635b4ce9ba84b02c74832b29)](https://app.codacy.com/gh/akdilsiz/poolboy-continued/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
+[![CircleCI](https://dl.circleci.com/status-badge/img/gh/akdilsiz/poolboy-continued/tree/master.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/akdilsiz/poolboy-continued/tree/master)
+[![Hex.pm](https://img.shields.io/hexpm/v/poolboy_continued.svg)](https://hex.pm/packages/poolboy_continued)
+[![Hex.pm](https://img.shields.io/hexpm/dt/poolboy_continued.svg)](https://hex.pm/packages/poolboy_continued)
+
 Poolboy Continued is an independently maintained fork of
 [Poolboy](https://github.com/devinus/poolboy), a worker pool for Erlang/OTP.
 It lets an application share a bounded number of worker processes across

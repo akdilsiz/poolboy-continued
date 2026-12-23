@@ -1,0 +1,94 @@
+version: 2.1
+
+jobs:
+  verify:
+    parameters:
+      otp:
+        type: string
+      image:
+        type: string
+      check_package:
+        type: boolean
+        default: false
+    docker:
+      - image: << parameters.image >>
+    environment:
+      EXPECTED_OTP: << parameters.otp >>
+    steps:
+      - checkout
+      - run:
+          name: Verify the toolchain and compile
+          command: |
+            set -euo pipefail
+            test -f src/poolboy.app.src
+            command -v rebar3
+            rebar3 version
+            erl -no_dot_erlang -noshell -eval '
+              File = filename:join([code:root_dir(), "releases",
+                                    erlang:system_info(otp_release), "OTP_VERSION"]),
+              {ok, Data} = file:read_file(File),
+              Version = string:trim(binary_to_list(Data)),
+              io:format("Erlang/OTP ~s~n", [Version]),
+              Version = os:getenv("EXPECTED_OTP"),
+              halt().'
+            make compile
+      - run:
+          name: Run EUnit and reject an empty suite
+          command: |
+            set -euo pipefail
+            make test 2>&1 | tee _build/eunit.log
+            # Rebar3 and the verbose EUnit reporter use different summaries.
+            grep -Eq '(^|[^0-9])([1-9][0-9]* tests?, 0 failures?|All [1-9][0-9]* tests passed)' _build/eunit.log
+      - when:
+          condition: << parameters.check_package >>
+          steps:
+            - run:
+                name: Build and inspect the Hex archive without publishing
+                command: |
+                  set -euo pipefail
+                  # Keep the packaging plugin out of consumer dependencies.
+                  scratch=$(mktemp -d "$PWD/_build/hex-check.XXXXXXXX")
+                  export HOME="$scratch/home"
+                  mkdir -p "$HOME/.config/rebar3"
+                  printf '%s\n' '{plugins, [{rebar3_hex, "7.5.1"}]}.' > "$HOME/.config/rebar3/rebar.config"
+                  rebar3 hex build package
+                  shopt -s globstar nullglob
+                  packages=(**/poolboy_continued-*.tar)
+                  if (( ${#packages[@]} != 1 )); then
+                    echo "Expected one Hex archive, found ${#packages[@]}" >&2
+                    exit 1
+                  fi
+                  tar -xOf "${packages[0]}" metadata.config > "$scratch/metadata.config"
+                  tar -xOf "${packages[0]}" contents.tar.gz > "$scratch/contents.tar.gz"
+                  tar -xzOf "$scratch/contents.tar.gz" src/poolboy.app.src > "$scratch/poolboy.app.src"
+                  # Hex may reformat the application file. Match its complete Erlang term.
+                  export HEX_CHECK_DIR="$scratch"
+                  erl -no_dot_erlang -noshell -eval '
+                    Dir = os:getenv("HEX_CHECK_DIR"),
+                    {ok, [{application, poolboy, Props}]} = file:consult("src/poolboy.app.src"),
+                    {ok, [{application, poolboy, Props}]} = file:consult(filename:join(Dir, "poolboy.app.src")),
+                    {ok, Terms} = file:consult(filename:join(Dir, "metadata.config")),
+                    Meta = maps:from_list(Terms),
+                    Get = fun(Key) -> maps:get(atom_to_binary(Key, utf8), Meta) end,
+                    true = Get(name) =:= list_to_binary("poolboy_continued"),
+                    true = Get(app) =:= list_to_binary("poolboy"),
+                    true = Get(version) =:= list_to_binary("1.6.0"),
+                    true = Get(licenses) =:= [list_to_binary("Unlicense")],
+                    halt().'
+                  for file in README.md LICENSE UNLICENSE src/*.erl; do
+                    tar -xzOf "$scratch/contents.tar.gz" "$file" | cmp - "$file"
+                  done
+
+workflows:
+  verify:
+    jobs:
+      # Docker Hub identifies the official Erlang images by SHA-256 digest.
+      - verify:
+          name: otp-22
+          otp: "22.3.4.26"
+          image: erlang@sha256:f5c84265a0bda184dfcc756b27057eadb21d808745222934d13de2418441b4ce
+      - verify:
+          name: otp-27
+          otp: "27.2.2"
+          image: erlang@sha256:f305e368dd40b133aee0869bfede81f4b6d0b2cf7f95b412e3425d60d5813382
+          check_package: true

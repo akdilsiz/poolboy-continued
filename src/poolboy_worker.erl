@@ -1,4 +1,4 @@
-%% Poolboy - A hunky Erlang worker pool factory
+%% Poolboy Continued - Startup contract for application-provided workers.
 
 -module(poolboy_worker).
 

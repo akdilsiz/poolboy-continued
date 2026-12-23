@@ -1,6 +1,6 @@
 -module(poolboy_tests).
 
--export([init/1, transition/2]).
+-export([init/1, transition/2, log/2]).
 
 -include_lib("eunit/include/eunit.hrl").
 
@@ -1218,6 +1218,837 @@ cancel_after_assignment_test() ->
         ?assertEqual([], get_monitors(Pool))
     after
         ok = pool_call(Pool, stop)
+    end.
+
+%% An elastic pool loses an idle base worker while the test holds another one.
+%% A refused replacement must cost neither the pool nor the held lease.
+elastic_idle_replacement_retry_test() ->
+    check_idle_repair(1, [3], {error, test_start_rejected}).
+
+%% The same trigger with every start accepted.
+elastic_idle_replacement_control_test() ->
+    with_probe_pool(2, 1, [], [], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        {retired, Old} = trigger_start(idle_replacement, Pool, Held),
+        {Sup, {ok, New}} = start_event(Counter, 3),
+        ?assertNotEqual(Old, New),
+        ?assertEqual({ready, 1, 0, 1}, poolboy:status(Pool)),
+        ok = poolboy:checkin(Pool, Held),
+        ?assertEqual({ready, 2, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual(3, atomics:get(Counter, 1))
+    end).
+
+%% ignore is a refused start for elastic and fixed replacement alike.
+ignored_elastic_replacement_test() ->
+    check_idle_repair(1, [{3, ignore}], ignore).
+
+ignored_fixed_replacement_test() ->
+    check_idle_repair(0, [{3, ignore}], ignore).
+
+%% Gate the refused start to read the pool before the first retry can run.
+check_idle_repair(MaxOverflow, Outcomes, Refused) ->
+    Label = case MaxOverflow of 0 -> full; _ -> overflow end,
+    with_probe_pool(2, MaxOverflow, Outcomes, [3], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        [{Held, Lease}] = pool_call(Pool, get_all_monitors),
+        {retired, Old} = trigger_start(idle_replacement, Pool, Held),
+        await_start_gate(Counter, 3, Sup),
+        Status = send_pool_request(Pool, status),
+        Health = send_pool_request(Pool, health),
+        release_start_gate(Counter, 3, Sup),
+        {Sup, Refused, RefusedAt} = timed_start_event(Counter, 3, 1000),
+        {reply, {Label, 0, 0, 1}} = await_pool_reply(Status, 1000),
+        {reply, #{state := repairing, missing := 1}} = await_pool_reply(Health, 1000),
+
+        {Sup, {ok, New}, StartedAt} = timed_start_event(Counter, 4, 1000),
+        ?assert(StartedAt - RefusedAt >= 99),
+        ?assertNotEqual(Old, New),
+        ?assertEqual({ready, 1, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assertEqual([New], pool_call(Pool, get_avail_workers)),
+        ?assertEqual([{Held, Lease}], pool_call(Pool, get_all_monitors)),
+        ?assertEqual([{process, self()}], get_monitors(Pool)),
+        ?assert(is_process_alive(Sup)),
+        ok = gen_server:call(Held, ping, 1000),
+
+        ok = poolboy:checkin(Pool, Held),
+        ?assertEqual({ready, 2, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual(4, atomics:get(Counter, 1))
+    end).
+
+%% A waiter keeps its place when the replacement meant for it is refused.
+elastic_waiter_repair_test() ->
+    check_elastic_waiter(checkout, reject).
+
+elastic_lease_waiter_repair_test() ->
+    check_elastic_waiter(lease, reject).
+
+elastic_waiter_replacement_control_test() ->
+    check_elastic_waiter(checkout, control).
+
+%% A and B hold both workers and C waits when B's worker dies.
+check_elastic_waiter(Api, Mode) ->
+    {Refused, Served} = case Mode of
+        reject -> {[3], 4};
+        control -> {[], 3}
+    end,
+    with_probe_pool(1, 1, Refused, Refused, fun(Pool, Sup, Counter) ->
+        A = poolboy:checkout(Pool),
+        B = poolboy:checkout(Pool),
+        {Sup, {ok, B}} = start_event(Counter, 2),
+        Ref = make_ref(),
+        C = case Api of
+            checkout -> queue_checkout(Pool);
+            lease -> send_pool_request(Pool, {checkout_lease, {lease, Ref}, true})
+        end,
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        kill_repair_worker(B),
+        case Mode of
+            reject -> assert_waiter_kept(Pool, Sup, Counter);
+            control -> ok
+        end,
+
+        {Sup, {ok, Replacement}} = start_event(Counter, Served),
+        {reply, Replacement} = await_pool_reply(C, 1000),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        ?assertEqual(none, repair_state(Pool)),
+        case Api of
+            checkout ->
+                ok = poolboy:checkin(Pool, Replacement);
+            lease ->
+                %% The waiter's own reference followed it to the new worker.
+                ok = poolboy:checkin(Pool, Replacement),
+                ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+                ok = poolboy:checkin(Pool, Replacement, Ref)
+        end,
+        ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertMatch([{_, A, worker, _}], pool_call(Pool, get_all_workers)),
+        ok = poolboy:checkin(Pool, A),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual([], get_monitors(Pool)),
+        ?assertEqual(Served, atomics:get(Counter, 1))
+    end).
+
+%% Read the pool between the refusal of start 3 and its retry.
+assert_waiter_kept(Pool, Sup, Counter) ->
+    await_start_gate(Counter, 3, Sup),
+    Status = send_pool_request(Pool, status),
+    Health = send_pool_request(Pool, health),
+    release_start_gate(Counter, 3, Sup),
+    {Sup, {error, test_start_rejected}} = start_event(Counter, 3),
+    {reply, {full, 0, 1, 1}} = await_pool_reply(Status, 1000),
+    {reply, #{state := repairing, missing := 1}} = await_pool_reply(Health, 1000),
+    ok.
+
+%% A waiter that leaves during the backoff leaves its claimed slot behind. The
+%% next timer gives the slot back without a start.
+elastic_cancelled_waiter_releases_slot_test() ->
+    check_departed_waiter(cancel).
+
+elastic_dead_waiter_releases_slot_test() ->
+    check_departed_waiter(kill).
+
+check_departed_waiter(Departure) ->
+    with_probe_pool(1, 1, [3], [3], fun(Pool, Sup, Counter) ->
+        A = poolboy:checkout(Pool),
+        B = poolboy:checkout(Pool),
+        {Sup, {ok, B}} = start_event(Counter, 2),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            Leave = queue_departing_waiter(Departure, Pool),
+            ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+            kill_repair_worker(B),
+            await_start_gate(Counter, 3, Sup),
+            ok = Leave(),
+            Status = send_pool_request(Pool, status),
+            release_start_gate(Counter, 3, Sup),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 3),
+            {reply, {full, 0, 1, 1}} = await_pool_reply(Status, 1000),
+
+            await_repair_timer(Pool),
+            ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+            ?assertEqual(none, repair_state(Pool)),
+            ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+            ?assertEqual([{process, self()}], get_monitors(Pool)),
+            ?assertEqual(3, atomics:get(Counter, 1)),
+            ok = poolboy:checkin(Pool, A),
+            ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool))
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
+    end).
+
+%% Queue a waiter and return the action that makes it leave.
+queue_departing_waiter(cancel, Pool) ->
+    CancelRef = make_ref(),
+    _ = send_pool_request(Pool, {checkout, CancelRef, true}),
+    fun() -> gen_server:cast(Pool, {cancel_waiting, CancelRef}) end;
+queue_departing_waiter(kill, Pool) ->
+    {Caller, Watch} = start_blocking_checkout(Pool),
+    fun() ->
+        exit(Caller, kill),
+        killed = await_down(Caller, Watch),
+        await_pool_caller_down(Pool, Caller)
+    end.
+
+%% The last healthy worker returns to a paused pool whose base slot is empty.
+%% Retiring it as surplus would leave the pool without any worker.
+elastic_return_keeps_worker_test() ->
+    with_probe_pool(1, 1, [3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+        A = poolboy:checkout(Pool),
+        B = poolboy:checkout(Pool),
+        {Sup, {ok, B}} = start_event(Counter, 2),
+        CancelRef = make_ref(),
+        Waiting = send_pool_request(Pool, {checkout, CancelRef, true}),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        kill_repair_worker(A),
+        await_start_gate(Counter, 3, Sup),
+        release_start_gate(Counter, 3, Sup),
+        assert_retry_exhaustion(Pool, Sup, Counter),
+
+        ok = gen_server:cast(Pool, {cancel_waiting, CancelRef}),
+        ?assertEqual({full, 0, 1, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => paused, missing => 1}, poolboy:health(Pool)),
+        ok = poolboy:checkin(Pool, B),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual(none, repair_state(Pool)),
+        ?assertEqual([B], pool_call(Pool, get_avail_workers)),
+        ?assertMatch([{_, B, worker, _}], pool_call(Pool, get_all_workers)),
+        ok = gen_server:call(B, ping, 1000),
+        ?assertEqual([], get_monitors(Pool)),
+        ?assertEqual(timeout, await_pool_reply(Waiting, 0)),
+        ?assertEqual(6, atomics:get(Counter, 1))
+    end).
+
+%% With every worker lost and every retry refused, no waiter is left blocked.
+%% The free overflow slot still serves the next checkout.
+elastic_rejects_empty_pool_waiters_test() ->
+    with_probe_pool(1, 1, [3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+        exhaust_elastic_pool(Pool, Sup, Counter),
+        ?assertEqual({overflow, 0, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual([], pool_call(Pool, get_all_workers)),
+        ?assertEqual([], pool_call(Pool, get_all_monitors)),
+        ?assertEqual([], get_monitors(Pool)),
+        ?assertEqual(#{state => paused, missing => 1}, poolboy:health(Pool)),
+        ?assertEqual(6, atomics:get(Counter, 1)),
+
+        Worker = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Worker}} = start_event(Counter, 7),
+        ?assertEqual({full, 0, 1, 1}, poolboy:status(Pool)),
+        ok = poolboy:checkin(Pool, Worker),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)),
+        ?assertEqual(7, atomics:get(Counter, 1))
+    end).
+
+%% A paused pool with a free overflow slot tries one start per checkout, not a
+%% probe followed by a second start for the same caller.
+elastic_paused_pool_starts_once_per_checkout_test() ->
+    with_probe_pool(1, 1, lists:seq(3, 10), [3], fun(Pool, Sup, Counter) ->
+        exhaust_elastic_pool(Pool, Sup, Counter),
+        expire_repair_pause(Pool),
+        ?assertExit(worker_start_failed, poolboy:checkout(Pool, false, 1000)),
+        ?assertEqual(7, atomics:get(Counter, 1)),
+        ?assertExit(worker_start_failed, poolboy:checkout(Pool, true, 1000)),
+        ?assertEqual(8, atomics:get(Counter, 1))
+    end).
+
+%% A waiter leaves a paused pool while it still claims the overflow slot. The
+%% next checkout must see that slot as free and make exactly one start, both
+%% before and after the pause ends.
+elastic_abandoned_overflow_claim_test() ->
+    with_probe_pool(2, 1, lists:seq(4, 9), [], fun(Pool, Sup, Counter) ->
+        A = poolboy:checkout(Pool),
+        B = poolboy:checkout(Pool),
+        C = poolboy:checkout(Pool),
+        {Sup, {ok, C}} = start_event(Counter, 3),
+        {A, Lease} = lists:keyfind(A, 1, pool_call(Pool, get_all_monitors)),
+        CancelRef = make_ref(),
+        _ = send_pool_request(Pool, {checkout, CancelRef, true}),
+        ?assertEqual({full, 0, 1, 3}, poolboy:status(Pool)),
+
+        kill_repair_worker(B),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 4),
+        kill_seen_by_pool(Pool, C),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 5),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 6),
+        {Sup, {error, test_start_rejected}, LastAt} =
+            timed_start_event(Counter, 7, 2600),
+        assert_paused_until(Pool, LastAt),
+        ok = gen_server:cast(Pool, {cancel_waiting, CancelRef}),
+        ?assertEqual({full, 0, 1, 1}, poolboy:status(Pool)),
+        ?assertEqual(#{state => paused, missing => 2}, poolboy:health(Pool)),
+
+        ?assertExit(worker_start_failed, poolboy:checkout(Pool, false, 1000)),
+        ?assertEqual(8, atomics:get(Counter, 1)),
+        expire_repair_pause(Pool),
+        ?assertExit(worker_start_failed, poolboy:checkout(Pool, false, 1000)),
+        ?assertEqual(9, atomics:get(Counter, 1)),
+
+        Extra = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Extra}} = start_event(Counter, 10),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        ?assertEqual(#{state => paused, missing => 1}, poolboy:health(Pool)),
+        ?assertEqual(10, atomics:get(Counter, 1)),
+        ?assert(lists:member({A, Lease}, pool_call(Pool, get_all_monitors))),
+        ok = gen_server:call(A, ping, 1000)
+    end).
+
+%% Lose both workers of a 1+1 pool while a transaction and a raw request wait.
+%% The caller's script must refuse starts 3 to 6 and gate start 3.
+exhaust_elastic_pool(Pool, Sup, Counter) ->
+    A = poolboy:checkout(Pool),
+    B = poolboy:checkout(Pool),
+    {Sup, {ok, B}} = start_event(Counter, 2),
+    Calls = atomics:new(1, []),
+    Callback = fun(_) -> atomics:add_get(Calls, 1, 1) end,
+    1 = erlang:trace(Pool, true, ['receive']),
+    {Caller, Watch} = try
+        start_blocking_checkout(Pool, fun() ->
+            poolboy:transaction(Pool, Callback, infinity)
+        end)
+    after
+        erlang:trace(Pool, false, ['receive'])
+    end,
+    Waiting = queue_checkout(Pool),
+    ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+
+    kill_repair_worker(A),
+    await_start_gate(Counter, 3, Sup),
+    kill_repair_worker(B),
+    release_start_gate(Counter, 3, Sup),
+    assert_retry_exhaustion(Pool, Sup, Counter),
+    {reply, worker_start_failed} = await_pool_reply(Waiting, 1000),
+    worker_start_failed = await_down(Caller, Watch),
+    ?assertEqual(0, atomics:get(Calls, 1)),
+    ok.
+
+%% Three losses share one retry series. The two waiters are served in order and
+%% the overflow slot nobody waits for is given back without a start.
+elastic_coalesces_losses_test() ->
+    with_probe_pool(2, 1, [4], [4], fun(Pool, Sup, Counter) ->
+        First = poolboy:checkout(Pool),
+        Second = poolboy:checkout(Pool),
+        Third = poolboy:checkout(Pool),
+        {Sup, {ok, Third}} = start_event(Counter, 3),
+        Older = queue_checkout(Pool),
+        Newer = queue_checkout(Pool),
+        ?assertEqual({full, 0, 1, 3}, poolboy:status(Pool)),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            kill_repair_worker(First),
+            await_start_gate(Counter, 4, Sup),
+            kill_repair_worker(Second),
+            await_pool_worker_exit(Pool, Second),
+            kill_repair_worker(Third),
+            await_pool_worker_exit(Pool, Third),
+            release_start_gate(Counter, 4, Sup),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 4),
+
+            {Sup, {ok, OlderWorker}, OlderAt} = timed_start_event(Counter, 5, 1000),
+            {reply, OlderWorker} = await_pool_reply(Older, 1000),
+            {Sup, {ok, NewerWorker}, NewerAt} = timed_start_event(Counter, 6, 1000),
+            {reply, NewerWorker} = await_pool_reply(Newer, 1000),
+            ?assert(NewerAt - OlderAt >= 99),
+
+            %% The timers that follow starts 4, 5 and 6. The last starts nothing.
+            await_repair_timer(Pool),
+            await_repair_timer(Pool),
+            await_repair_timer(Pool),
+            ?assertEqual(none, repair_state(Pool)),
+            ?assertEqual({overflow, 0, 0, 2}, poolboy:status(Pool)),
+            ?assertEqual(6, atomics:get(Counter, 1))
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
+    end).
+
+%% The same three losses with accepted starts: one start per waiting caller.
+elastic_coalesced_losses_control_test() ->
+    with_probe_pool(2, 1, [], [], fun(Pool, Sup, Counter) ->
+        First = poolboy:checkout(Pool),
+        Second = poolboy:checkout(Pool),
+        Third = poolboy:checkout(Pool),
+        {Sup, {ok, Third}} = start_event(Counter, 3),
+        Older = queue_checkout(Pool),
+        Newer = queue_checkout(Pool),
+        ?assertEqual({full, 0, 1, 3}, poolboy:status(Pool)),
+
+        kill_repair_worker(First),
+        {Sup, {ok, OlderWorker}} = start_event(Counter, 4),
+        {reply, OlderWorker} = await_pool_reply(Older, 1000),
+        kill_repair_worker(Second),
+        {Sup, {ok, NewerWorker}} = start_event(Counter, 5),
+        {reply, NewerWorker} = await_pool_reply(Newer, 1000),
+        kill_seen_by_pool(Pool, Third),
+        ?assertEqual({overflow, 0, 0, 2}, poolboy:status(Pool)),
+        ?assertEqual(5, atomics:get(Counter, 1))
+    end).
+
+%% Checkout does not change while an elastic pool repairs: free overflow
+%% capacity still starts a worker, and the pending timer then has nothing to do.
+elastic_checkout_during_repair_test() ->
+    with_probe_pool(2, 1, [3], [3], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            trigger_start(idle_replacement, Pool, Held),
+            await_start_gate(Counter, 3, Sup),
+            Request = send_pool_request(Pool, {checkout, make_ref(), false}),
+            Status = send_pool_request(Pool, status),
+            release_start_gate(Counter, 3, Sup),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 3),
+            {Sup, {ok, Extra}} = start_event(Counter, 4),
+            {reply, Extra} = await_pool_reply(Request, 1000),
+            {reply, {full, 0, 1, 2}} = await_pool_reply(Status, 1000),
+
+            await_repair_timer(Pool),
+            ?assertEqual({overflow, 0, 0, 2}, poolboy:status(Pool)),
+            ?assertEqual(none, repair_state(Pool)),
+            ok = poolboy:checkin(Pool, Extra),
+            ok = poolboy:checkin(Pool, Held),
+            ?assertEqual({ready, 2, 0, 0}, poolboy:status(Pool)),
+            ?assertEqual(4, atomics:get(Counter, 1))
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
+    end).
+
+%% Stopping an elastic pool cancels the active retry like a fixed pool does.
+elastic_stop_during_backoff_test() ->
+    with_probe_pool(2, 1, [3, 4, 5], [], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        trigger_start(idle_replacement, Pool, Held),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 3),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 4),
+        {Sup, {error, test_start_rejected}} = start_event(Counter, 5),
+        {retry, Timer, []} = repair_state(Pool),
+        ?assert(is_integer(erlang:read_timer(Timer))),
+        Down = [{Pid, monitor(process, Pid)} || Pid <- [Pool, Sup, Held]],
+        ok = poolboy:stop(Pool),
+        lists:foreach(fun({Pid, Ref}) ->
+            ?assertNotEqual(noproc, await_down(Pid, Ref))
+        end, Down),
+        ?assertEqual(false, erlang:read_timer(Timer)),
+        ?assertEqual(5, atomics:get(Counter, 1))
+    end).
+
+%% A negative size is outside the option's type but has always started a pool.
+%% Compatibility control: apart from health/1 the old code does the same.
+negative_size_gives_back_overflow_test() ->
+    {Pool, Counter} = start_probe_pool(-1, 2, [], []),
+    try
+        lists:foreach(fun(Attempt) ->
+            Worker = poolboy:checkout(Pool, false, 1000),
+            {_, {ok, Worker}} = start_event(Counter, Attempt),
+            ?assertEqual({overflow, 0, 1, 1}, poolboy:status(Pool)),
+            kill_seen_by_pool(Pool, Worker),
+            ?assertEqual({overflow, 0, 0, 0}, poolboy:status(Pool)),
+            ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool))
+        end, [1, 2]),
+        Last = poolboy:checkout(Pool, false, 1000),
+        {_, {ok, Last}} = start_event(Counter, 3),
+        ok = gen_server:call(Last, ping, 1000),
+        ok = poolboy:checkin(Pool, Last),
+        ?assertEqual({overflow, 0, 0, 0}, poolboy:status(Pool))
+    after
+        ok = pool_call(Pool, stop)
+    end.
+
+%% A worker that returns ignore leaves no child, so the caller of an overflow
+%% start gets the ordinary rejection and the pool keeps the held lease.
+ignored_overflow_start_test_() ->
+    [{atom_to_list(Path), fun() -> check_ignored_overflow(Path) end}
+     || Path <- [overflow_false, overflow_true, overflow_transaction]].
+
+check_ignored_overflow(Path) ->
+    with_probe_pool(1, 1, [{2, ignore}], [], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        [{Held, Lease}] = pool_call(Pool, get_all_monitors),
+        ?assertExit(worker_start_failed, request_ignored_worker(Path, Pool)),
+        {Sup, ignore} = start_event(Counter, 2),
+        ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertMatch([{_, Held, worker, _}], pool_call(Pool, get_all_workers)),
+        ?assertEqual([{Held, Lease}], pool_call(Pool, get_all_monitors)),
+
+        Extra = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Extra}} = start_event(Counter, 3),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool))
+    end).
+
+request_ignored_worker(overflow_transaction, Pool) ->
+    poolboy:transaction(Pool, fun(_) -> error(unexpected_callback) end, 1000);
+request_ignored_worker(Path, Pool) ->
+    poolboy:checkout(Pool, Path =:= overflow_true, 1000).
+
+%% Initial population stays fail-fast when the first worker returns ignore.
+ignored_initial_worker_test() ->
+    Counter = atomics:new(1, []),
+    Args = [{start_probe, {self(), Counter, [{1, ignore}], [1]}}],
+    Options = [{worker_module, poolboy_test_worker}, {size, 1}, {max_overflow, 0}],
+    {Starter, Ref} = spawn_monitor(fun() ->
+        case poolboy:start(Options, Args) of
+            {ok, Pool} ->
+                ok = pool_call(Pool, stop),
+                error(unexpected_pool_start);
+            Result -> exit({result, Result})
+        end
+    end),
+    Sup = receive
+        {Counter, 1, Pid, start_gate} -> Pid
+    after 1000 -> error(missing_initial_start_gate)
+    end,
+    SupRef = monitor(process, Sup),
+    release_start_gate(Counter, 1, Sup),
+    {Sup, ignore} = start_event(Counter, 1),
+    {result, {error, {{badmatch, {error, worker_start_ignored}},
+                      [{poolboy, new_worker, 1, _} | _]}}} = await_down(Starter, Ref),
+    ?assertNotEqual(noproc, await_down(Sup, SupRef)),
+    ?assertEqual(1, atomics:get(Counter, 1)).
+
+%% Start information does not change how the pool treats a worker.
+start_info_worker_test() ->
+    Outcomes = [{1, info}, {2, info}, {3, info}],
+    {Pool, Counter} = start_probe_pool(1, 1, Outcomes, []),
+    try
+        {Sup, {ok, Base, info}} = start_event(Counter, 1),
+        Base = poolboy:checkout(Pool, false, 1000),
+        Extra = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Extra, info}} = start_event(Counter, 2),
+        ok = gen_server:call(Base, ping, 1000),
+        ok = gen_server:call(Extra, ping, 1000),
+        Children = [Pid || {_, Pid, _, _} <- pool_call(Pool, get_all_workers)],
+        ?assertEqual(lists:sort([Base, Extra]), lists:sort(Children)),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        ok = poolboy:checkin(Pool, Extra),
+        ?assertEqual({overflow, 0, 0, 1}, poolboy:status(Pool)),
+        ok = poolboy:checkin(Pool, Base),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+
+        kill_repair_worker(Base),
+        {Sup, {ok, Replacement, info}} = start_event(Counter, 3),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+        ?assertEqual(Replacement, poolboy:checkout(Pool, false, 1000)),
+        ok = gen_server:call(Replacement, ping, 1000),
+        ok = poolboy:checkin(Pool, Replacement),
+        ?assertEqual(3, atomics:get(Counter, 1))
+    after
+        ok = pool_call(Pool, stop)
+    end.
+
+%% A healthy pool is ok with nothing missing, whatever its callers do.
+healthy_elastic_pool_health_test() ->
+    check_healthy_health(1).
+
+healthy_fixed_pool_health_test() ->
+    check_healthy_health(0).
+
+check_healthy_health(MaxOverflow) ->
+    with_probe_pool(2, MaxOverflow, [], [], fun(Pool, _Sup, _Counter) ->
+        assert_healthy(Pool, {ready, 2, 0, 0}),
+        First = poolboy:checkout(Pool),
+        assert_healthy(Pool, {ready, 1, 0, 1}),
+        Rest = [poolboy:checkout(Pool) || _ <- lists:seq(1, 1 + MaxOverflow)],
+        Full = {full, 0, MaxOverflow, 2 + MaxOverflow},
+        assert_healthy(Pool, Full),
+
+        Waiting = queue_checkout(Pool),
+        assert_healthy(Pool, Full),
+        ok = poolboy:checkin(Pool, First),
+        {reply, First} = await_pool_reply(Waiting, 1000),
+        assert_healthy(Pool, Full),
+        lists:foreach(fun(Worker) -> ok = poolboy:checkin(Pool, Worker) end,
+                      [First | Rest]),
+        assert_healthy(Pool, {ready, 2, 0, 0})
+    end).
+
+assert_healthy(Pool, Status) ->
+    ?assertEqual(Status, poolboy:status(Pool)),
+    ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool)).
+
+%% The health reply follows a fixed pool from its first refused start to the
+%% probe that fills the last slot.
+fixed_repair_health_test() ->
+    with_fixed_repair_pool([3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        trigger_start(idle_replacement, Pool, Held),
+        await_start_gate(Counter, 3, Sup),
+        Health = send_pool_request(Pool, health),
+        release_start_gate(Counter, 3, Sup),
+        {reply, #{state := repairing, missing := 1}} = await_pool_reply(Health, 1000),
+        assert_retry_exhaustion(Pool, Sup, Counter),
+        ?assertEqual(#{state => paused, missing => 1}, poolboy:health(Pool)),
+
+        expire_repair_pause(Pool),
+        Probed = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Probed}} = start_event(Counter, 7),
+        ?assertEqual(#{state => ok, missing => 0}, poolboy:health(Pool))
+    end).
+
+%% One warning per exhausted series, without the start reason or the worker
+%% arguments. Healthy replacements and a renewed pause write nothing.
+%% Two real retry series outlast EUnit's default limit of 5 seconds.
+paused_pool_warns_once_test_() ->
+    {timeout, 30, fun check_paused_pool_warning/0}.
+
+check_paused_pool_warning() ->
+    ok = logger:add_handler(?MODULE, ?MODULE, #{level => warning, config => self()}),
+    try
+        with_probe_pool(2, 1, [], [], fun(Pool, Sup, Counter) ->
+            Held = poolboy:checkout(Pool),
+            trigger_start(idle_replacement, Pool, Held),
+            {Sup, {ok, _}} = start_event(Counter, 3),
+            ?assertEqual({ready, 1, 0, 1}, poolboy:status(Pool)),
+            ?assertEqual([], warnings_from(Pool))
+        end),
+        with_probe_pool(1, 1, [3, 4, 5, 6], [3], fun(Pool, Sup, Counter) ->
+            exhaust_elastic_pool(Pool, Sup, Counter),
+            [Warning] = warnings_from(Pool),
+            ?assertNotEqual(nomatch, string:find(Warning, pid_to_list(Pool))),
+            ?assertNotEqual(nomatch, string:find(Warning, "missing 1")),
+            ?assertEqual(nomatch, string:find(Warning, "test_start_rejected")),
+            ?assertEqual(nomatch, string:find(Warning, "start_probe"))
+        end),
+        with_fixed_repair_pool([3, 4, 5, 6, 7], [], fun(Pool, Sup, Counter) ->
+            true = register(poolboy_warned_pool, Pool),
+            Held = poolboy:checkout(Pool),
+            trigger_start(idle_replacement, Pool, Held),
+            assert_retry_exhaustion(Pool, Sup, Counter),
+            [Warning] = warnings_from(Pool),
+            ?assertNotEqual(nomatch, string:find(Warning, "poolboy_warned_pool")),
+
+            expire_repair_pause(Pool),
+            ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
+            {Sup, {error, test_start_rejected}} = start_event(Counter, 7),
+            ?assertEqual([], warnings_from(Pool))
+        end)
+    after
+        ok = logger:remove_handler(?MODULE)
+    end.
+
+%% Logger handler of paused_pool_warns_once_test_/0. It runs in the logging
+%% process, so a later reply from that process follows the forwarded event.
+log(#{level := warning, meta := #{pid := Pid}} = Event, #{config := Observer}) ->
+    Observer ! {logged, Pid, Event},
+    ok;
+log(_Event, _Config) ->
+    ok.
+
+%% The formatted text of every warning the pool has logged so far.
+warnings_from(Pool) ->
+    receive
+        {logged, Pool, Event} ->
+            Text = logger_formatter:format(Event, #{template => [msg]}),
+            [unicode:characters_to_list(Text) | warnings_from(Pool)]
+    after 0 -> []
+    end.
+
+%% Stopping a full 1+1 pool ends the pool, its supervisor and both leased
+%% workers. The pool's monitors on the borrower end with the pool process.
+elastic_full_shutdown_test() ->
+    with_probe_pool(1, 1, [], [], fun(Pool, Sup, Counter) ->
+        Base = poolboy:checkout(Pool),
+        Extra = poolboy:checkout(Pool),
+        {Sup, {ok, Extra}} = start_event(Counter, 2),
+        ?assertEqual({full, 0, 1, 2}, poolboy:status(Pool)),
+        ?assertEqual([{process, self()}, {process, self()}], get_monitors(Pool)),
+        Down = [{Pid, monitor(process, Pid), Reason}
+                || {Pid, Reason} <- [{Pool, normal}, {Sup, shutdown},
+                                     {Base, shutdown}, {Extra, shutdown}]],
+        ok = poolboy:stop(Pool),
+        lists:foreach(fun({Pid, Ref, Reason}) ->
+            ?assertEqual(Reason, await_down(Pid, Ref))
+        end, Down)
+    end).
+
+%% Requests that arrive during a slow worker start are handled afterwards in
+%% the order they were sent.
+slow_start_keeps_request_order_test() ->
+    with_probe_pool(1, 1, [], [2], fun(Pool, Sup, Counter) ->
+        Base = poolboy:checkout(Pool),
+        Starting = queue_checkout(Pool),
+        await_start_gate(Counter, 2, Sup),
+        Queued = queue_checkout(Pool),
+        ok = poolboy:checkin(Pool, Base),
+        Status = send_pool_request(Pool, status),
+        release_start_gate(Counter, 2, Sup),
+        {Sup, {ok, Extra}} = start_event(Counter, 2),
+
+        Refs = {Starting, Queued, Status},
+        ?assertEqual({Starting, Extra}, next_pool_reply(Refs)),
+        ?assertEqual({Queued, Base}, next_pool_reply(Refs)),
+        ?assertEqual({Status, {full, 0, 1, 2}}, next_pool_reply(Refs))
+    end).
+
+%% The oldest reply in the mailbox among the three requests.
+next_pool_reply({First, Second, Third}) ->
+    receive
+        {Ref, Reply} when Ref =:= First; Ref =:= Second; Ref =:= Third ->
+            {Ref, Reply}
+    after 1000 -> error(missing_pool_reply)
+    end.
+
+%% A raising callback returns its worker, and the caller sees the original
+%% class, reason and stack.
+transaction_exception_reaches_caller_test() ->
+    with_probe_pool(1, 0, [], [], fun(Pool, _Sup, _Counter) ->
+        %% A made-up stack shows whether the original one is passed on.
+        Origin = [{?MODULE, transaction_origin, 0, []}],
+        lists:foreach(fun(Class) ->
+            Raise = fun(_) -> erlang:raise(Class, {raised, Class}, Origin) end,
+            try poolboy:transaction(Pool, Raise) of
+                Result -> error({unexpected_result, Result})
+            catch
+                Caught:Reason:Stack ->
+                    ?assertEqual({Class, {raised, Class}, Origin},
+                                 {Caught, Reason, Stack})
+            end,
+            ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool)),
+            ?assertEqual([], get_monitors(Pool))
+        end, [error, exit, throw])
+    end).
+
+%% A lease reference, a monitor notice and a repair timer of an earlier lease
+%% must not touch the next lease of the same worker.
+stale_references_keep_next_lease_test() ->
+    with_probe_pool(1, 0, [], [], fun(Pool, _Sup, Counter) ->
+        {Worker, First} = poolboy:checkout_lease(Pool, true, 1000),
+        [{Worker, OldMonitor}] = pool_call(Pool, get_all_monitors),
+        ok = poolboy:checkin(Pool, Worker, First),
+        {Worker, Current} = poolboy:checkout_lease(Pool, true, 1000),
+        [{Worker, Monitor}] = pool_call(Pool, get_all_monitors),
+
+        Pool ! {'DOWN', OldMonitor, process, self(), killed},
+        Pool ! {timeout, make_ref(), repair},
+        ok = poolboy:checkin(Pool, Worker, First),
+        ?assertEqual({full, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual([{Worker, Monitor}], pool_call(Pool, get_all_monitors)),
+        ?assertEqual([{process, self()}], get_monitors(Pool)),
+        ?assertEqual(1, atomics:get(Counter, 1)),
+        ok = poolboy:checkin(Pool, Worker, Current),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool))
+    end).
+
+%% A borrower that returned its worker is no longer watched, so its death after
+%% the worker was lent again leaves the new lease alone.
+returned_borrower_death_keeps_new_lease_test() ->
+    with_probe_pool(1, 0, [], [], fun(Pool, _Sup, _Counter) ->
+        Parent = self(),
+        {Borrower, Watch} = spawn_monitor(fun() ->
+            Held = poolboy:checkout(Pool, true, 1000),
+            ok = poolboy:checkin(Pool, Held),
+            {ready, 1, 0, 0} = poolboy:status(Pool),
+            Parent ! {self(), returned, Held},
+            receive stop -> ok after 2000 -> error(missing_stop) end
+        end),
+        Worker = receive
+            {Borrower, returned, Returned} -> Returned
+        after 1000 -> error(missing_return)
+        end,
+        Worker = poolboy:checkout(Pool, false, 1000),
+        Leases = pool_call(Pool, get_all_monitors),
+        ?assertEqual([{process, self()}], get_monitors(Pool)),
+
+        exit(Borrower, kill),
+        killed = await_down(Borrower, Watch),
+        ?assertEqual({full, 0, 0, 1}, poolboy:status(Pool)),
+        ?assertEqual(Leases, pool_call(Pool, get_all_monitors)),
+        ok = poolboy:checkin(Pool, Worker),
+        ?assertEqual({ready, 1, 0, 0}, poolboy:status(Pool))
+    end).
+
+%% A queued lease caller that dies before assignment is skipped, and the next
+%% waiter gets the worker.
+dead_lease_waiter_is_skipped_test() ->
+    with_probe_pool(1, 0, [], [], fun(Pool, _Sup, _Counter) ->
+        {Worker, Ref} = poolboy:checkout_lease(Pool, true, 1000),
+        1 = erlang:trace(Pool, true, ['receive']),
+        try
+            {Caller, Watch} = spawn_monitor(fun() ->
+                poolboy:checkout_lease(Pool, true, infinity)
+            end),
+            receive
+                {trace, Pool, 'receive',
+                 {'$gen_call', {Caller, _}, {checkout_lease, _, true}}} -> ok
+            after 1000 -> error(missing_lease_waiter)
+            end,
+            Next = queue_checkout(Pool),
+            %% This call fences both requests. Only then may the caller die.
+            ?assertEqual(3, length(get_monitors(Pool))),
+            exit(Caller, kill),
+            killed = await_down(Caller, Watch),
+            await_pool_caller_down(Pool, Caller),
+
+            ok = poolboy:checkin(Pool, Worker, Ref),
+            {reply, Worker} = await_pool_reply(Next, 1000),
+            ?assertEqual({full, 0, 0, 1}, poolboy:status(Pool)),
+            ?assertEqual([{process, self()}], get_monitors(Pool))
+        after
+            erlang:trace(Pool, false, ['receive'])
+        end
+    end).
+
+%% The real deadline, without moving it: no probe inside the pause and one
+%% after it.
+real_probe_pause_test_() ->
+    {timeout, 30, fun check_real_probe_pause/0}.
+
+check_real_probe_pause() ->
+    with_fixed_repair_pool([3, 4, 5, 6], [], fun(Pool, Sup, Counter) ->
+        Held = poolboy:checkout(Pool),
+        trigger_start(idle_replacement, Pool, Held),
+        assert_retry_exhaustion(Pool, Sup, Counter),
+        {paused, Until} = repair_state(Pool),
+        ?assertEqual(full, poolboy:checkout(Pool, false, 1000)),
+        ?assertEqual(6, atomics:get(Counter, 1)),
+
+        %% Only the passing of time may end this pause.
+        Remaining = Until - erlang:monotonic_time(millisecond),
+        receive after max(Remaining, 0) + 1 -> ok end,
+        Probed = poolboy:checkout(Pool, false, 1000),
+        {Sup, {ok, Probed}, ProbedAt} = timed_start_event(Counter, 7, 1000),
+        ?assert(ProbedAt >= Until),
+        ?assertEqual(none, repair_state(Pool))
+    end).
+
+%% Like with_fixed_repair_pool for any shape with at least one base worker.
+with_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts, Run) ->
+    {Pool, Counter} = start_probe_pool(Size, MaxOverflow, RejectStarts, GateStarts),
+    try
+        {Sup, {ok, _}} = start_event(Counter, 1),
+        lists:foreach(fun(Attempt) ->
+            {Sup, {ok, _}} = start_event(Counter, Attempt)
+        end, lists:seq(2, Size)),
+        Run(Pool, Sup, Counter)
+    after
+        case is_process_alive(Pool) of
+            true -> poolboy:stop(Pool);
+            false -> ok
+        end
+    end.
+
+%% A test-side DOWN does not fence the pool's EXIT. Trace its arrival instead.
+kill_seen_by_pool(Pool, Worker) ->
+    1 = erlang:trace(Pool, true, ['receive']),
+    try
+        kill_repair_worker(Worker),
+        await_pool_worker_exit(Pool, Worker)
+    after
+        erlang:trace(Pool, false, ['receive'])
+    end.
+
+%% Once traced, the EXIT is in the pool's mailbox ahead of any later request.
+await_pool_worker_exit(Pool, Worker) ->
+    receive
+        {trace, Pool, 'receive', {'EXIT', Worker, killed}} -> ok
+    after 1000 -> error(missing_worker_exit)
+    end.
+
+%% A traced timer message is likewise handled before any later request.
+await_repair_timer(Pool) ->
+    receive
+        {trace, Pool, 'receive', {timeout, _, repair}} -> ok
+    after 1000 -> error(missing_repair_timer)
     end.
 
 %% Send several requests in order without creating another test process.

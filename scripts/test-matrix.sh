@@ -114,7 +114,7 @@ run_suite() {
         old_digest=$(cd "$previous" && sha256sum "${sources[@]}" | sha256sum)
         new_digest=$(sha256sum "${sources[@]}" | sha256sum)
         [[ ${old_digest%% *} == 1d5a3d8f65dfd2d97c5d2d53cb0d17a4c53d6dcd187a7f9888a7962aec9d0d68 &&
-           ${new_digest%% *} == adad3a3bc25050726394b6de61e4bc7ae032a0348b253ab0746893815c0f5472 ]] || {
+           ${new_digest%% *} == c9963b2364883e4f83d518530bef78d378992463b3231a1c1e4f3b51b419cf8d ]] || {
             echo 'TRANSITION SOURCE MISMATCH'; exit 1;
         }
         echo "TRANSITION_SOURCE old=${old_digest%% *} candidate=${new_digest%% *}"
@@ -342,7 +342,7 @@ mask() {
 # A summary from an older test build must not satisfy the current gate.
 complete_eunit() {
     local file=$1 count=$2 name
-    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 68 )) || return 1
+    [[ $count =~ ^[1-9][0-9]*$ ]] && (( count >= 102 )) || return 1
     grep -qx 'COMPILE PASSED' "$file" || return 1
     grep -qx 'EUNIT COMPLETED' "$file" || return 1
     for name in fifo_replacement_order lifo_replacement_order \
